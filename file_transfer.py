@@ -11,6 +11,8 @@ import os
 import socket
 from enum import Enum
 
+from tools import is_lnx_archive
+
 # Versuche xmodem Library zu laden
 try:
     from xmodem import XMODEM, XMODEM1k
@@ -387,6 +389,26 @@ class FileTransfer:
             else:
                 raise ValueError(f"Unbekanntes Protokoll: {self.protocol}")
     
+    def _finalize_lnx_path(self, path):
+        """Rename a received file to .lnx if its content is a Lynx archive."""
+        if not path or not os.path.isfile(path):
+            return path
+        with open(path, 'rb') as f:
+            if not is_lnx_archive(f.read(1024)):
+                return path
+        base, ext = os.path.splitext(path)
+        base = base.rstrip('.')  # BBS names may end with stray dots
+        if ext.lower() in ('.prg', '.seq') and base.lower().endswith('.lnx'):
+            base = base[:-4].rstrip('.')  # drop duplicate default suffix
+        if ext.lower() == '.lnx':
+            new_path = base + ext
+        else:
+            new_path = base if base.lower().endswith('.lnx') else base + '.lnx'
+        if new_path != path:
+            os.replace(path, new_path)
+            self.log(f"✓ Lynx archive detected: {os.path.basename(new_path)}")
+        return new_path
+
     def receive_file(self, filepath, callback=None):
         """
         Empfängt Datei mit gewähltem Protokoll
@@ -762,18 +784,18 @@ class FileTransfer:
                 # xmodem library handled alles (CRC senden, NAKs, etc.)
                 # Erhöhe retry auf 32 für Linux-Kompatibilität
                 success = modem.recv(stream, retry=32, timeout=10)
-                
-                if success:
-                    import os
-                    filesize = os.path.getsize(filepath)
-                    self.log(f"✓ XMODEM RECEIVE ERFOLGREICH ({filesize} bytes)")
-                    if callback:
-                        # Final callback mit korrekter Größe
-                        callback(filesize, filesize, "Transfer complete")
-                    return True
-                else:
-                    self.log("✗ XMODEM RECEIVE FEHLGESCHLAGEN")
-                    return False
+
+            if not success:
+                self.log("✗ XMODEM RECEIVE FEHLGESCHLAGEN")
+                return False
+            filepath = self._finalize_lnx_path(filepath)
+            self.last_received_filepath = filepath
+            filesize = os.path.getsize(filepath)
+            self.log(f"✓ XMODEM RECEIVE ERFOLGREICH ({filesize} bytes)")
+            if callback:
+                # Final callback mit korrekter Größe
+                callback(filesize, filesize, "Transfer complete")
+            return True
         except Exception as e:
             self.log(f"ERROR: {str(e)}")
             return False
@@ -833,7 +855,9 @@ class FileTransfer:
             # Speichere Datei
             with open(filepath, 'wb') as f:
                 f.write(received_data)
-            
+            filepath = self._finalize_lnx_path(filepath)
+            self.last_received_filepath = filepath
+
             if callback:
                 callback(len(received_data), len(received_data), "Empfang erfolgreich!")
             
@@ -1483,8 +1507,8 @@ class FileTransfer:
             for char in ['/', '\\', ':', '*', '?', '"', '<', '>', '|']:
                 safe_filename = safe_filename.replace(char, '-')
             
-            # Entferne auch führende/trailing spaces und dots
-            safe_filename = safe_filename.strip('. ')
+            # Entferne auch führende/trailing spaces und doppelte Punkte
+            safe_filename = '.'.join(p for p in safe_filename.split('.') if p).strip(' .')
             
             if safe_filename != filename:
                 self.log(f"⚠ Filename sanitized: '{filename}' → '{safe_filename}'")
@@ -1507,10 +1531,13 @@ class FileTransfer:
             if not self._ymodem_receive_data_slow(target_file, filesize, safe_filename, file_count, callback):
                 self.log("✗ Data receive FAILED")
                 return False
-            
-            files_received.append(safe_filename)
-            self.log(f"✓ File {file_count} completed: {filename}")
-        
+
+            target_file = self._finalize_lnx_path(target_file)
+            files_received.append(os.path.basename(target_file))
+            self.log(f"✓ File {file_count} completed: {os.path.basename(target_file)}")
+
+        paths = [os.path.join(target_dir, f) for f in files_received]
+        self.last_received_filepath = paths[0] if len(paths) == 1 else paths
         self.log(f"\n✓ YMODEM RECEIVE COMPLETED")
         self.log(f"  Files received: {len(files_received)}")
         return True
@@ -1806,7 +1833,15 @@ class FileTransfer:
         zm = ZModemTransfer(self)
         # filepath ist bei ZModem ein Verzeichnis (Dateiname kommt vom Sender)
         save_dir = filepath if os.path.isdir(filepath) else os.path.dirname(filepath)
-        return zm.receive(save_dir, callback)
+        scan_dir = save_dir or '.'
+        before = set(os.listdir(scan_dir))
+        success = zm.receive(save_dir, callback)
+        if success:
+            paths = [os.path.join(scan_dir, name)
+                     for name in set(os.listdir(scan_dir)) - before]
+            paths = [self._finalize_lnx_path(p) for p in paths]
+            self.last_received_filepath = paths[0] if len(paths) == 1 else paths
+        return success
     
     # ==================================================================================
     # PUNTER C1 PROTOCOL IMPLEMENTATION
@@ -2144,18 +2179,23 @@ class FileTransfer:
                 if start[0] == 'header':
                     _, filename, ftype = start
                     self.log(f"Received header: {filename},{ftype}")
-                    safe = filename
+                    safe = '.'.join(p for p in filename.split('.') if p)  # no empty/double dots
                     for ch in '/\\:*?"<>|':
                         safe = safe.replace(ch, '-')
                     ext = '.seq' if ftype.upper() == 'S' else '.prg'
-                    if '.' not in safe:
-                        safe = safe + ext
+                    name_lower = safe.lower()
+                    if name_lower.endswith('.lnx') or '.lnx.' in name_lower:
+                        # BBS sent a Lynx archive: keep .lnx, drop a duplicate default suffix
+                        if name_lower.endswith(ext):
+                            safe = safe[:-len(ext)]
+                    else:
+                        if '.' not in safe:
+                            safe = safe + ext
+                        if not safe.lower().endswith(ext):
+                            safe = safe + ext
 
-                    if not safe.endswith(ext):
-                        safe = safe + ext
-                        
                     # for correctness, if it is a starzip file remove the extension
-                    if safe[0].isnumeric() and safe[1] == '!' and safe.endswith(ext):
+                    if safe[:1].isdigit() and safe[1:2] == '!' and safe.lower().endswith(ext):
                         safe = safe[:-len(ext)]
 
                     safe = safe.lower()
@@ -2183,9 +2223,10 @@ class FileTransfer:
 
                 if callback:
                     callback(0, 0, "Empfange Datei...")
-                if self._pc1_receive_one(current, callback, opened=opened):
-                    received.append(current)
-                    self.log(f"\n✓ File {len(received)} received: {current}")
+                final_path = self._pc1_receive_one(current, callback, opened=opened)
+                if final_path:
+                    received.append(final_path)
+                    self.log(f"\n✓ File {len(received)} received: {final_path}")
                 else:
                     self.log(f"ERROR receiving file -> {current}")
                     if self._pc1_gone():
@@ -2392,11 +2433,13 @@ class FileTransfer:
             return False
         with open(filepath, 'wb') as f:
             f.write(data)
+        filepath = self._finalize_lnx_path(filepath)
+        display = os.path.basename(filepath)
         self.log(f"✓ Received {len(data)} bytes -> {filepath}")
         if callback:
             callback(len(data), len(data), f"FILE_COMPLETE:{display}:{blocks}:{len(data)}")
             callback(len(data), len(data), f"{display}: Complete!")
-        return True
+        return filepath
 
     def _pc1_drain_sb(self):
         """Discard the repeated S/B the sender emits at end-off (spec bug);
@@ -2435,7 +2478,12 @@ class FileTransfer:
         if ',' in s:
             name, _, typ = s.rpartition(',')
             name = name.strip(' \x04')
-            typ = (typ.strip(' \x00\x04')[:1].upper() or 'P')
+            raw_typ = typ.strip(' \x00\x04').upper()
+            if raw_typ.startswith('LNX'):
+                name += '.LNX'
+            elif name.upper().endswith(',LNX'):
+                name = name[:-4] + '.LNX'
+            typ = raw_typ[:1] or 'P'
             if any(c.isalnum() for c in name):
                 return ('header', name, typ if typ in ('P', 'S') else 'P')
             return None
@@ -2693,6 +2741,9 @@ class FileTransfer:
             success, received_files = turbo.receive_files(target_dir, callback)
             
             if success and received_files:
+                received_files = [self._finalize_lnx_path(f) for f in received_files]
+                self.last_received_filepath = (received_files[0] if len(received_files) == 1
+                                               else received_files)
                 bps, duration = turbo.get_speed()
                 self.log(f"✓ TURBOMODEM MULTI-RECEIVE ERFOLGREICH")
                 self.log(f"  Files received: {len(received_files)}")
@@ -3184,6 +3235,8 @@ class FileTransfer:
                 # Sende OK
                 self.send_raw(ok_response)
                 
+                actual_filepath = self._finalize_lnx_path(actual_filepath)
+                filename = os.path.basename(actual_filepath)
                 self.log(f"✓ File complete: {filename}")
                 received_files.append(actual_filepath)
                 

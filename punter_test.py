@@ -427,6 +427,78 @@ def test_multi_plain(tmp_path):
     assert read_named(d, 'tool.prg') == D_MED
 
 
+def make_lnx(data):
+    """Minimal one-file Lynx archive with a non-LNX transfer header name."""
+    blocks = (len(data) + 253) // 254
+    last = len(data) - (blocks - 1) * 254 + 1
+    entry = b"FULL".ljust(16, b"\xA0") + b"\r " + str(blocks).encode() + b" \rP\r " + str(last).encode() + b" \r"
+    header = b"\x00\x00\x00\r 1 *STAR LYNX\r 1 \r" + entry
+    header += b"\x00" * (-len(header) % 254)
+    return header + data + b"\x00" * (-len(data) % 254)
+
+
+def test_finalize_lnx_path_renames_other_protocols(tmp_path):
+    ft = FileTransfer(FakeConnection(), protocol=TransferProtocol.YMODEM, debug=False)
+    archive = make_lnx(D_SMALL)
+
+    plain = tmp_path / "game.prg"
+    plain.write_bytes(archive)
+    assert ft._finalize_lnx_path(str(plain)) == str(tmp_path / "game.lnx")
+    assert (tmp_path / "game.lnx").read_bytes() == archive
+
+    duplicate = tmp_path / "demo.lnx.prg"
+    duplicate.write_bytes(archive)
+    assert ft._finalize_lnx_path(str(duplicate)) == str(tmp_path / "demo.lnx")
+    assert (tmp_path / "demo.lnx").read_bytes() == archive
+
+    normal = tmp_path / "sound.prg"
+    normal.write_bytes(D_SMALL)
+    assert ft._finalize_lnx_path(str(normal)) == str(normal)
+    assert normal.exists()
+
+    for name, expected in [('trailing..prg', 'trailing.lnx'),
+                           ('dots..lnx', 'dots.lnx'),
+                           ('dots.lnx.', 'dots.lnx')]:
+        p = tmp_path / name
+        p.write_bytes(archive)
+        assert ft._finalize_lnx_path(str(p)) == str(tmp_path / expected)
+        assert (tmp_path / expected).read_bytes() == archive
+
+
+def test_multi_lnx_keeps_extension(tmp_path):
+    d = download(tmp_path, sender_script([(b'GAME.LNX,P', 'P', D_SMALL),
+                                          (b'DEMO.LNX.PRG,P', 'P', D_MED),
+                                          (b'ARCHIVE,LNX', 'P', D_SMALL),
+                                          (b'TOOLS,LNX,P', 'P', D_MED)]))
+    assert read_named(d, 'game.lnx') == D_SMALL
+    assert read_named(d, 'demo.lnx') == D_MED
+    assert read_named(d, 'archive.lnx') == D_SMALL
+    assert read_named(d, 'tools.lnx') == D_MED
+
+
+def test_multi_lnx_trailing_dots(tmp_path):
+    archive = make_lnx(D_SMALL)
+    d = download(tmp_path, sender_script([(b'GAME.,P', 'P', archive),
+                                          (b'DEMO.LNX.,P', 'P', D_MED),
+                                          (b'TOOLS..LNX,P', 'P', D_MED)]))
+    assert read_named(d, 'game.lnx') == archive
+    assert read_named(d, 'demo.lnx') == D_MED
+    assert read_named(d, 'tools.lnx') == D_MED
+
+
+def test_multi_no_double_dots(tmp_path):
+    d = download(tmp_path, sender_script([(b'GAME.,P', 'P', D_SMALL),
+                                          (b'DEMO..PRG,P', 'P', D_MED)]))
+    assert read_named(d, 'game.prg') == D_SMALL
+    assert read_named(d, 'demo.prg') == D_MED
+
+
+def test_lnx_detected_from_content(tmp_path):
+    archive = make_lnx(D_SMALL)
+    d = download(tmp_path, sender_script([(b'GAME,P', 'P', archive)]))
+    assert read_named(d, 'game.lnx') == archive
+
+
 def test_multi_laggy(tmp_path):
     d = download(tmp_path, sender_script([(b'GAME1,P', 'P', D_MED),
                                           (b'README,S', 'S', D_SMALL)],
