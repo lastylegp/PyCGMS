@@ -2191,8 +2191,6 @@ class FileTransfer:
                     else:
                         if '.' not in safe:
                             safe = safe + ext
-                        if not safe.lower().endswith(ext):
-                            safe = safe + ext
 
                     # for correctness, if it is a starzip file remove the extension
                     if safe[:1].isdigit() and safe[1:2] == '!' and safe.lower().endswith(ext):

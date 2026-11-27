@@ -69,6 +69,11 @@ Place these files in the same directory as the terminal:
 python bbs_terminal.py
 ```
 
+Connect directly to a phonebook entry (fuzzy match; uncertain matches ask for confirmation):
+```bash
+./bbs_terminal.py --connect rapidfire
+```
+
 Or use the launcher script:
 ```bash
 python run_terminal.py

@@ -10,6 +10,8 @@ import queue
 import urllib.request
 import re
 import html
+import difflib
+import argparse
 from PIL import Image, ImageTk
 
 # Serial port support (optional)
@@ -5322,17 +5324,21 @@ class BBSTerminal(TextSelectionMixin, tk.Tk):
         dialog = BBSDialDialog(self)
         self.wait_window(dialog)
         if dialog.result:
-            self.connect_bbs(
-                dialog.result['host'], 
-                dialog.result['port'],
-                dialog.result.get('username', ''),
-                dialog.result.get('password', ''),
-                dialog.result.get('send_delay', 100),
-                dialog.result.get('protocol'),  # Protocol laden!
-                dialog.result.get('transfer_speed'),  # Transfer Speed laden!
-                dialog.result.get('connection_mode', 'ip'),  # Connection Mode!
-                dialog.result.get('emulation')  # Emulation Mode!
-            )
+            self.connect_bbs_entry(dialog.result)
+
+    def connect_bbs_entry(self, bbs):
+        """Connect using a phonebook entry (dialer or --connect)."""
+        self.connect_bbs(
+            bbs['host'],
+            bbs.get('port', 23),
+            bbs.get('username', ''),
+            bbs.get('password', ''),
+            bbs.get('send_delay', 100),
+            bbs.get('protocol'),
+            bbs.get('transfer_speed'),
+            bbs.get('connection_mode', 'ip'),
+            bbs.get('emulation')
+        )
     
     def show_upload(self):
         """F1 - Upload"""
@@ -8355,6 +8361,63 @@ class BBSTerminal(TextSelectionMixin, tk.Tk):
         self.after(50, self.update_loop)
 
 
+def find_bbs(query, config):
+    """Return (entry, certain) for a fuzzy lookup in the phonebook."""
+    entries = list(config.get('favorites') or []) + list(config.get('bbs_list') or [])
+    unique = []
+    seen = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or not entry.get('name') or not entry.get('host'):
+            continue
+        key = (entry['host'].lower(), entry.get('port', 23))
+        if key not in seen:
+            seen.add(key)
+            unique.append(entry)
+
+    q = query.strip().lower()
+    if not q:
+        return None, False
+    ranked = []
+    for entry in unique:
+        score = max(
+            difflib.SequenceMatcher(None, q, entry['name'].lower()).ratio(),
+            difflib.SequenceMatcher(None, q, entry['host'].lower()).ratio()
+        )
+        ranked.append((score, entry))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    if not ranked or ranked[0][0] < 0.5:
+        return None, False
+    # shortcut: ratio >= 0.8 with a clear runner-up gap counts as certain;
+    # raise the cutoff if short names start colliding.
+    certain = ranked[0][0] >= 0.8 and (len(ranked) == 1 or ranked[0][0] - ranked[1][0] >= 0.05)
+    return ranked[0][1], certain
+
+
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description="PYCGMS BBS terminal")
+    parser.add_argument('--connect', metavar='NAME',
+                        help='fuzzy-connect to a phonebook BBS (e.g. --connect rapidfire)')
+    args = parser.parse_args()
+
     app = BBSTerminal()
+
+    def connect_from_cli():
+        entry, certain = find_bbs(args.connect, app.settings)
+        if not entry:
+            messagebox.showinfo("BBS not found",
+                                f"No phonebook entry matches '{args.connect}'.", parent=app)
+            app.show_dial_dialog()
+            return
+        if not certain:
+            target = f"{entry['name']} ({entry['host']}:{entry.get('port', 23)})"
+            if not messagebox.askyesno(
+                    "Confirm BBS connection",
+                    f"No certain match for '{args.connect}'.\nConnect to {target}?",
+                    parent=app):
+                app.show_dial_dialog()
+                return
+        app.connect_bbs_entry(entry)
+
+    if args.connect:
+        app.after(0, connect_from_cli)
     app.mainloop()

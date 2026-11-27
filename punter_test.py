@@ -486,6 +486,15 @@ def test_multi_lnx_trailing_dots(tmp_path):
     assert read_named(d, 'tools.lnx') == D_MED
 
 
+def test_multi_extension_handling(tmp_path):
+    d = download(tmp_path, sender_script([(b'NOTES.TXT,P', 'P', D_SMALL),
+                                          (b'SOUND.BIN,S', 'S', D_MED),
+                                          (b'NOEXT,P', 'P', D_MED)]))
+    assert read_named(d, 'notes.txt') == D_SMALL
+    assert read_named(d, 'sound.bin') == D_MED
+    assert read_named(d, 'noext.prg') == D_MED
+
+
 def test_multi_no_double_dots(tmp_path):
     d = download(tmp_path, sender_script([(b'GAME.,P', 'P', D_SMALL),
                                           (b'DEMO..PRG,P', 'P', D_MED)]))
