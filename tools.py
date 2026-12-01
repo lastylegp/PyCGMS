@@ -841,6 +841,20 @@ def _zipcode_compress_block(data):
     return 0, data
 
 
+def d64_filename(name, *exts):
+    """Derive a D64 filename from an archive name.
+
+    Strips one of the given extensions (case-insensitive) and replaces spaces
+    with underscores. Dots inside the name are never treated as an extension.
+    """
+    lower = name.lower()
+    for ext in exts:
+        if lower.endswith(ext.lower()):
+            name = name[:-len(ext)]
+            break
+    return name.replace(' ', '_') + '.d64'
+
+
 def d64_to_zipcode(image_path, out_base, disk_id=None):
     """
     Convert a D64 image to 4 ZipCode files.

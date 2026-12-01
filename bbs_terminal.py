@@ -38,6 +38,8 @@ from terminal_extensions import ScrollbackBuffer, ScrollbackViewer, TextSelectio
 # Version (single source of truth)
 PYCGMS_VERSION = "1.2"
 
+DEFAULT_DOWNLOAD_DIR = os.path.expanduser('~/Downloads')
+
 # Global debug flag - set by BBSTerminal when settings are loaded
 _TERMINAL_DEBUG = False
 
@@ -1959,7 +1961,7 @@ class SettingsDialog(tk.Toplevel):
         
         # Download Folder
         ttk.Label(folders_frame, text="Download:", font=('Arial', 9, 'bold')).grid(row=1, column=0, sticky=tk.W, pady=2)
-        self.download_folder_var = tk.StringVar(value=parent.settings.get('download_folder', ''))
+        self.download_folder_var = tk.StringVar(value=parent.settings.get('download_folder') or DEFAULT_DOWNLOAD_DIR)
         download_entry = ttk.Entry(folders_frame, textvariable=self.download_folder_var, width=22)
         download_entry.grid(row=1, column=1, padx=3, pady=2)
         ttk.Button(folders_frame, text="...", command=self.browse_download_folder, width=3).grid(row=1, column=2, pady=2)
@@ -2237,10 +2239,17 @@ class ToolsMenuDialog(tk.Toplevel):
         y = parent.winfo_y() + (parent.winfo_height() // 2) - (self.winfo_height() // 2)
         self.geometry(f"+{x}+{y}")
     
+    def _download_dir(self):
+        """Download folder from settings, falling back to ~/Downloads."""
+        path = self.parent.settings.get('download_folder') or DEFAULT_DOWNLOAD_DIR
+        os.makedirs(path, exist_ok=True)
+        return path
+    
     def zip_to_d64(self):
         """ZIP to D64 Converter - Konvertiert ZipCode (1!xxx.prg etc.) zu D64"""
         filepath = filedialog.askopenfilename(
             parent=self,
+            initialdir=self._download_dir(),
             title="Select ZipCode File (1!*.prg)",
             filetypes=[
                 ("ZipCode Files", "1!*"),
@@ -2265,14 +2274,13 @@ class ToolsMenuDialog(tk.Toplevel):
                 parent=self)
             base_name = filename
         
-        # Output D64 Name
-        base_without_ext = os.path.splitext(base_name)[0]
-        d64_name = base_without_ext + ".d64"
-        d64_path = os.path.join(dirname, d64_name)
+        # Output D64 goes to the configured download folder
+        from tools import zipcode_to_d64, d64_filename
+        d64_name = d64_filename(base_name, '.prg')
+        d64_path = os.path.join(self._download_dir(), d64_name)
         
         # Konvertiere
         try:
-            from tools import zipcode_to_d64
             result = zipcode_to_d64(base_name if not dirname else os.path.join(dirname, base_name), d64_path)
             
             if result == 0:
@@ -2293,6 +2301,7 @@ class ToolsMenuDialog(tk.Toplevel):
         """D64 to ZIP Converter - Converts D64 to ZipCode Files"""
         filepath = filedialog.askopenfilename(
             parent=self,
+            initialdir=self._download_dir(),
             title="Select D64 Image",
             filetypes=[
                 ("D64 Files", "*.d64 *.D64"),
@@ -2304,11 +2313,11 @@ class ToolsMenuDialog(tk.Toplevel):
             return
         
         import os
-        dirname = os.path.dirname(filepath)
         filename = os.path.basename(filepath)
-        base_without_ext = os.path.splitext(filename)[0]
+        base_without_ext = os.path.splitext(filename)[0].replace(' ', '_')
         prg_name = base_without_ext + ".prg"
-        prg_base = os.path.join(dirname, prg_name) if dirname else prg_name
+        # Output ZipCode files go to the configured download folder
+        prg_base = os.path.join(self._download_dir(), prg_name)
         
         # Konvertiere
         try:
@@ -2331,6 +2340,7 @@ class ToolsMenuDialog(tk.Toplevel):
         """LNX to D64 Converter - Converts Lynx Archive to D64"""
         filepath = filedialog.askopenfilename(
             parent=self,
+            initialdir=self._download_dir(),
             title="Select Lynx Archive",
             filetypes=[
                 ("Lynx Files", "*lnx* *LNX*"),
@@ -2343,22 +2353,15 @@ class ToolsMenuDialog(tk.Toplevel):
             return
         
         import os
-        dirname = os.path.dirname(filepath)
         filename = os.path.basename(filepath)
         
-        # Remove .lnx or .LNX.prg extensions
-        base = filename
-        for ext in ['.lnx.prg', '.LNX.prg', '.lnx', '.LNX', '.prg', '.PRG']:
-            if base.lower().endswith(ext.lower()):
-                base = base[:-len(ext)]
-                break
-        
-        d64_name = base + ".d64"
-        d64_path = os.path.join(dirname, d64_name) if dirname else d64_name
+        from tools import lnx_to_d64, d64_filename
+        d64_name = d64_filename(filename, '.lnx.prg', '.lnx', '.prg')
+        # Output D64 goes to the configured download folder
+        d64_path = os.path.join(self._download_dir(), d64_name)
         
         # Convert
         try:
-            from tools import lnx_to_d64
             result = lnx_to_d64(filepath, d64_path)
             
             if result == 0:
@@ -2380,6 +2383,7 @@ class ToolsMenuDialog(tk.Toplevel):
         # File Dialog für D64/D71/D81/D2M/D4M/DNP
         filepath = filedialog.askopenfilename(
             parent=self,
+            initialdir=self._download_dir(),
             title="Select Disk Image",
             filetypes=[
                 ("All Disk Images", "*.d64 *.d71 *.d81 *.d2m *.d4m *.dnp *.D64 *.D71 *.D81 *.D2M *.D4M *.DNP"),
@@ -5439,7 +5443,7 @@ class BBSTerminal(TextSelectionMixin, tk.Tk):
                 speed_profile = TransferSpeed.NORMAL
             
             # Log-Verzeichnis = Download-Verzeichnis (auch für Upload-Logs)
-            log_dir = self.settings.get('download_folder', os.path.dirname(os.path.abspath(__file__)))
+            log_dir = self.settings.get('download_folder') or DEFAULT_DOWNLOAD_DIR
             
             transfer = FileTransfer(self.bbs_connection.client, upload_protocol, speed_profile, log_dir=log_dir, debug=transfer_debug)
             
@@ -5567,13 +5571,9 @@ class BBSTerminal(TextSelectionMixin, tk.Tk):
             messagebox.showwarning("Not Connected", "Connect to BBS first!")
             return
         
-        # Nutze Download Ordner aus Settings, falls gesetzt
-        # Sonst: Script-Root Verzeichnis
-        download_dir = self.settings.get('download_folder', None)
-        if not download_dir:
-            import os
-            # Script-Root (wo run_terminal.py liegt)
-            download_dir = os.path.dirname(os.path.abspath(__file__))
+        # Download folder from settings, falling back to ~/Downloads
+        download_dir = self.settings.get('download_folder') or DEFAULT_DOWNLOAD_DIR
+        os.makedirs(download_dir, exist_ok=True)
         
         # Day folder subfolder if enabled
         download_dir = self.get_day_folder(download_dir, for_upload=False)
@@ -5614,7 +5614,7 @@ class BBSTerminal(TextSelectionMixin, tk.Tk):
                 speed_profile = TransferSpeed.NORMAL
             
             # Log-Verzeichnis = Download-Verzeichnis
-            log_dir = self.settings.get('download_folder', os.path.dirname(os.path.abspath(__file__)))
+            log_dir = self.settings.get('download_folder') or DEFAULT_DOWNLOAD_DIR
             
             transfer = FileTransfer(self.bbs_connection.client, self.current_protocol, speed_profile, log_dir=log_dir, debug=transfer_debug)
             
@@ -6316,9 +6316,8 @@ class BBSTerminal(TextSelectionMixin, tk.Tk):
         debug_print("[ZMODEM] Starting auto-download...")
         
         # Download-Verzeichnis
-        download_dir = self.settings.get('download_folder', None)
-        if not download_dir:
-            download_dir = os.path.dirname(os.path.abspath(__file__))
+        download_dir = self.settings.get('download_folder') or DEFAULT_DOWNLOAD_DIR
+        os.makedirs(download_dir, exist_ok=True)
         
         self.transfer_active = True
         transfer_debug = self.settings.get('transfer_debug', False)
@@ -6467,7 +6466,7 @@ class BBSTerminal(TextSelectionMixin, tk.Tk):
             except ValueError:
                 speed_profile = TransferSpeed.NORMAL
             
-            download_dir = self.settings.get('download_folder', os.path.dirname(os.path.abspath(__file__)))
+            download_dir = self.settings.get('download_folder') or DEFAULT_DOWNLOAD_DIR
             transfer = FileTransfer(self.bbs_connection.client, TransferProtocol.ZMODEM,
                                     speed_profile, log_dir=download_dir, debug=transfer_debug)
             progress.file_transfer = transfer
@@ -7392,6 +7391,8 @@ class BBSTerminal(TextSelectionMixin, tk.Tk):
                     config.setdefault('serial_baudrate', 9600)
                     config.setdefault('local_echo', False)
                     config.setdefault('use_day_folders', False)
+                    if not config.get('download_folder'):
+                        config['download_folder'] = DEFAULT_DOWNLOAD_DIR
                     config.setdefault('window_geometry', '')
                     return config
         except:
@@ -7405,7 +7406,8 @@ class BBSTerminal(TextSelectionMixin, tk.Tk):
             'connection_mode': 'ip',
             'serial_port': '',
             'serial_baudrate': 9600,
-            'local_echo': False
+            'local_echo': False,
+            'download_folder': DEFAULT_DOWNLOAD_DIR
         }
     
     def get_day_folder(self, base_dir, for_upload=False):

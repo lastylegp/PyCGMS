@@ -105,6 +105,12 @@ def test_zipcode_roundtrip(tmp_path):
     assert out.read_bytes() == image.read_bytes()
 
 
+def test_d64_filename_keeps_inner_dots_and_underscores_spaces():
+    assert tools.d64_filename("o.run_p+3h-3ad", ".prg") == "o.run_p+3h-3ad.d64"
+    assert tools.d64_filename("my game.prg", ".prg") == "my_game.d64"
+    assert tools.d64_filename("my game.LNX.PRG", ".lnx.prg", ".lnx", ".prg") == "my_game.d64"
+
+
 def test_zipcode_end_marker(tmp_path):
     part = tmp_path / "1!ok.prg"
     sectors = b"".join(bytes([0x41, s, 0]) for s in range(21))
