@@ -424,10 +424,15 @@ class ScrollbackViewer(tk.Toplevel):
     """
     
     def __init__(self, parent, scrollback_buffer, terminal_width=80,
-                 amiga_mode=False, amiga_font=None):
+                 amiga_mode=False, amiga_font=None, charset_mode='lower'):
         super().__init__(parent)
         self.amiga_mode = amiga_mode
         self.amiga_font = amiga_font
+        # Anzeige-Charset. Kommt vom Live-Terminal (letzter Stream-Code ODER
+        # manuelle F8-Umschaltung) und steuert die Font-Auswahl im Viewer.
+        # Wird NICHT durch das erneute Parsen der Rohbytes ueberschrieben, damit
+        # ein F8-Wechsel (upper->lower) auch im Scrollback sichtbar ist.
+        self.charset_mode = 'upper' if charset_mode == 'upper' else 'lower'
         mode_label = "ANSI/Amiga" if amiga_mode else "PETSCII"
         self.title(f"Scrollback Buffer ({mode_label}) - {terminal_width} Columns")
         self.geometry("1280x800")
@@ -458,6 +463,11 @@ class ScrollbackViewer(tk.Toplevel):
         ttk.Button(toolbar, text="Clear Buffer", command=self.clear_buffer).pack(side=tk.LEFT, padx=2)
         ttk.Button(toolbar, text="Save RAW", command=self.save_raw).pack(side=tk.LEFT, padx=2)
         ttk.Button(toolbar, text="Save Text", command=self.save_text).pack(side=tk.LEFT, padx=2)
+        self.charset_btn = ttk.Button(toolbar, text="", width=14,
+                                      command=self.toggle_charset)
+        if not self.amiga_mode:
+            self.charset_btn.pack(side=tk.LEFT, padx=2)
+            self._update_charset_btn()
         
         # Page-Navigation
         nav_frame = ttk.Frame(toolbar)
@@ -695,6 +705,19 @@ class ScrollbackViewer(tk.Toplevel):
             )
         return screen, parser, renderer
 
+    def _update_charset_btn(self):
+        """Aktualisiert die Beschriftung des Charset-Buttons."""
+        btn = getattr(self, 'charset_btn', None)
+        if btn is not None:
+            label = "Charset: UPPER" if self.charset_mode == 'upper' else "Charset: lower"
+            btn.config(text=label)
+
+    def toggle_charset(self):
+        """Schaltet das Anzeige-Charset des Viewers um (upper <-> lower)."""
+        self.charset_mode = 'lower' if self.charset_mode == 'upper' else 'upper'
+        self._update_charset_btn()
+        self.render_viewport()
+
     def render_viewport(self):
         """Rendert den sichtbaren Bereich - füllt das ganze Fenster"""
         from PIL import Image
@@ -730,8 +753,8 @@ class ScrollbackViewer(tk.Toplevel):
         
         img = Image.new('RGB', (img_width, img_height), bg_color)
         
-        # Font
-        current_font = self.renderer.font_lower if self.screen.charset_mode == 'lower' else self.renderer.font_upper
+        # Font: Viewer-Charset (vom Live-Terminal / F8), NICHT aus Parse
+        current_font = self.renderer.font_lower if self.charset_mode == 'lower' else self.renderer.font_upper
         
         # Rendere sichtbare Zeilen
         for y in range(abs_start, abs_end):
@@ -782,7 +805,7 @@ class ScrollbackViewer(tk.Toplevel):
         # Fenster-Screen mit nur den sichtbaren Zeilen (Referenzen, kein Copy)
         win = PETSCIIScreenBuffer(width=self.screen.width, height=abs_end - abs_start)
         win.unlimited_growth = True
-        win.charset_mode = getattr(self.screen, 'charset_mode', 'lower')
+        win.charset_mode = self.charset_mode
         if hasattr(self.screen, 'screen_bg'):
             win.screen_bg = self.screen.screen_bg
         win.buffer = [self.screen.buffer[y] for y in range(abs_start, abs_end)]

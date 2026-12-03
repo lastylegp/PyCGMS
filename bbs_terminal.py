@@ -5912,9 +5912,10 @@ class BBSTerminal(tk.Tk):
     
     def show_scrollback(self):
         """F4 - Buffer Viewer"""
-        ScrollbackViewer(self, self.scrollback, self.screen_width, 
+        ScrollbackViewer(self, self.scrollback, self.screen_width,
                          amiga_mode=self.amiga_mode,
-                         amiga_font=self.settings.get('amiga_font', '') or None)
+                         amiga_font=self.settings.get('amiga_font', '') or None,
+                         charset_mode=getattr(self.screen, 'charset_mode', 'lower'))
     
     def _zmodem_auto_receive(self):
         """ZModem Auto-Download: Automatisch starten wenn ZRQINIT erkannt"""
