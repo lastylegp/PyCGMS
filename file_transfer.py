@@ -1949,7 +1949,7 @@ class FileTransfer:
         
         return True
     
-    def _punter_send(self, filepath, callback=None):
+    def _punter_send_legacy(self, filepath, callback=None):
         """
         Punter C1 Send - Sendet eine EINZELNE Datei (OHNE Header!)
         
@@ -1991,7 +1991,207 @@ class FileTransfer:
         
         return success
     
+    # =========================================================================
+    # PUNTER nach CCGMS 2021 (punter_c1.py) - ersetzt die alten Ablaeufe.
+    # Kompatibel zu: echtem CCGMS/C64-BBS, neuem CBase, altem CBase.
+    # =========================================================================
+
+    def _c1_core(self):
+        from punter_c1 import PunterC1
+        # Daten, die schon in der Queue liegen, in den Byte-Puffer holen
+        if hasattr(self.connection, 'receive_queue'):
+            while not self.connection.receive_queue.empty():
+                try:
+                    d = self.connection.receive_queue.get_nowait()
+                except Exception:
+                    break
+                if d:
+                    if isinstance(d, str):
+                        d = d.encode('latin-1')
+                    self.byte_buffer.extend(d)
+        return PunterC1(read_byte=self._read_byte, send=self.send_raw,
+                        log=self.log, cancelled=lambda: self.cancel_requested)
+
+    @staticmethod
+    def _c1_safe_name(name, letter):
+        import os
+        safe = name
+        for ch in '/\\:*?"<>|':
+            safe = safe.replace(ch, '-')
+        safe = ''.join(c for c in safe if ord(c) >= 32).strip() or time.strftime("download_%H%M%S")
+        ext = {'S': '.SEQ', 'U': '.USR'}.get(letter.upper(), '.PRG')
+        if '.' not in safe:
+            safe += ext
+        return safe
+
     def _punter_receive(self, filepath, callback=None):
+        """
+        Punter-Download (Einzel oder Multi), Ablauf wie CCGMS 2021.
+        Kommt ein Multi-Header (TABs), wird pro Header eine Datei empfangen
+        bis zum Ende-Marker; sonst Einzeldatei ohne Header.
+        """
+        import os
+        from punter_c1 import PunterAbort, FT_LETTER, GOO, ACK
+        self.log(f"\n{'='*60}\nPUNTER RECEIVE (CCGMS 2021): {filepath}\n{'='*60}")
+        p = self._c1_core()
+        is_dir = os.path.isdir(filepath)
+        target_dir = filepath if is_dir else os.path.dirname(filepath)
+        multi = (getattr(self, 'protocol', None) == TransferProtocol.PUNTER_MULTI)
+        files = 0
+
+        def save(path, data, nblk):
+            d = os.path.dirname(path)
+            if d:
+                os.makedirs(d, exist_ok=True)
+            with open(path, 'wb') as f:
+                f.write(data)
+            self.last_received_filepath = path
+            name = os.path.basename(path)
+            self.log(f"✓ Received {len(data)} bytes -> {path}")
+            if callback:
+                callback(len(data), len(data), f"FILE_COMPLETE:{name}:{nblk}:{len(data)}")
+                callback(len(data), len(data), f"{name}: Complete!")
+
+        def recv_one(path, name):
+            state = {'blk': 0}
+            def prog(n, blk):
+                state['blk'] = blk
+                if callback:
+                    callback(n, 0, f"{name}: Block {blk}")
+            ftype, data = p.receive_file(prog)
+            return ftype, data, state['blk']
+
+        try:
+            if callback:
+                callback(0, 0, "Warte auf BBS...")
+            # Start: GOO senden und schauen, ob ein Header (TAB) oder Punter kommt
+            header = None
+            win = b''
+            end = time.time() + 60
+            next_goo = 0
+            while True:
+                if self.cancel_requested:
+                    return False
+                if time.time() > end:
+                    self.log("ERROR: keine Antwort vom BBS")
+                    return False
+                if time.time() >= next_goo:
+                    p.send_code(GOO)
+                    next_goo = time.time() + 1.5
+                b = p.read_byte(0.2)
+                if b is None:
+                    continue
+                if b == 0x09:
+                    header = p.wait_header(timeout=30, first_byte=0x09)
+                    break
+                win = (win + bytes([b]))[-3:]
+                if win == ACK:
+                    p.pushback.extend(ACK)
+                    break
+                if win == GOO:
+                    break
+
+            if header is None:
+                # Einzeldatei ohne Header
+                ftype, data, nblk = recv_one(filepath, os.path.basename(filepath) or "download")
+                if is_dir:
+                    path = os.path.join(target_dir, self._c1_safe_name(time.strftime("download_%H%M%S"), FT_LETTER.get(ftype, 'P')))
+                else:
+                    path = filepath
+                save(path, data, nblk)
+                return True
+
+            while isinstance(header, tuple):
+                name, letter = header
+                safe = self._c1_safe_name(name, letter)
+                path = os.path.join(target_dir, safe) if (is_dir or files > 0 or multi) else filepath
+                self.log(f"Header: {name},{letter} -> {path}")
+                ftype, data, nblk = recv_one(path, safe)
+                save(path, data, nblk)
+                files += 1
+                header = p.wait_header(timeout=60 if multi else 10)
+            self.log(f"✓ PUNTER RECEIVE COMPLETE: {files} file(s)")
+            return files > 0
+        except PunterAbort as e:
+            self.log(f"ABBRUCH: {e}")
+            return False
+        except Exception as e:
+            self.log(f"ERROR: {e}")
+            import traceback
+            self.log(traceback.format_exc())
+            return False
+
+    def _c1_after_file(self, p, gap=1.8):
+        """
+        Nach einer gesendeten Datei (Multi): altes CBase verlangt S/B-SYN-
+        Handshake (sendet SYN), CCGMS-Empfaenger nicht. Kurz lauschen.
+        """
+        from punter_c1 import SYN, SB
+        t0 = time.time()
+        if p.accept((SYN,), 2.5):
+            p.send_code(SYN)
+            p.accept((SB,), 5.0)
+        rest = gap - (time.time() - t0)
+        if rest > 0:
+            time.sleep(rest)
+
+    def _c1_send_one(self, p, filepath, callback, prefix=""):
+        import os
+        from punter_c1 import ftype_for_name
+        with open(filepath, 'rb') as f:
+            data = f.read()
+        name = os.path.basename(filepath)
+        def prog(sent, total):
+            if callback:
+                callback(sent, total, f"{prefix}{name}: {sent}/{total}")
+        p.send_file(data, ftype_for_name(name), prog, legacy_echo=True)
+        if callback:
+            callback(len(data), len(data), f"{prefix}{name}: Complete!")
+
+    def _punter_send(self, filepath, callback=None):
+        """Punter-Upload einer Datei ohne Header (CCGMS F1)."""
+        from punter_c1 import PunterAbort
+        self.log(f"\n{'='*60}\nPUNTER SEND (CCGMS 2021): {filepath}\n{'='*60}")
+        p = self._c1_core()
+        try:
+            self._c1_send_one(p, filepath, callback)
+            return True
+        except PunterAbort as e:
+            self.log(f"ABBRUCH: {e}")
+            return False
+        except Exception as e:
+            self.log(f"ERROR: {e}")
+            import traceback
+            self.log(traceback.format_exc())
+            return False
+
+    def _punter_send_multi(self, filepaths, callback=None):
+        """Multi-Punter-Upload wie CCGMS: Header+Datei je File, dann Ende-Marker."""
+        import os
+        from punter_c1 import PunterAbort, ftype_for_name, c64_name, FT_LETTER
+        if isinstance(filepaths, str):
+            filepaths = [filepaths]
+        self.log(f"\n{'='*60}\nPUNTER MULTI SEND (CCGMS 2021): {len(filepaths)} files\n{'='*60}")
+        p = self._c1_core()
+        total = len(filepaths)
+        try:
+            for i, fp in enumerate(filepaths):
+                name = os.path.basename(fp)
+                p.send_header(c64_name(name), FT_LETTER[ftype_for_name(name)])
+                self._c1_send_one(p, fp, callback, prefix=f"[{i+1}/{total}] ")
+                self._c1_after_file(p)
+            p.send_end_marker()
+            return True
+        except PunterAbort as e:
+            self.log(f"ABBRUCH: {e}")
+            return False
+        except Exception as e:
+            self.log(f"ERROR: {e}")
+            import traceback
+            self.log(traceback.format_exc())
+            return False
+
+    def _punter_receive_legacy(self, filepath, callback=None):
         """
         Punter C1 Receive - Empfängt eine oder mehrere Dateien
         
@@ -2204,7 +2404,7 @@ class FileTransfer:
             max_retries = 3
             block1 = None
             for retry in range(max_retries):
-                block1 = self._punter_receive_block(timeout=15)
+                block1 = self._punter_receive_block(timeout=15, expected_size=8)
                 if block1 is not None:
                     break  # Erfolg!
                 
@@ -2296,7 +2496,7 @@ class FileTransfer:
             # Empfange Block2 (8 Bytes) - mit Retry bei Checksum-Fehler
             block2 = None
             for retry in range(max_retries):
-                block2 = self._punter_receive_block(timeout=15)
+                block2 = self._punter_receive_block(timeout=15, first_data=True)
                 if block2 is not None:
                     break  # Erfolg!
                 
@@ -2424,7 +2624,7 @@ class FileTransfer:
         """Alias für Kompatibilität"""
         return self._punter_do_end_off_client()
     
-    def _punter_receive_block(self, timeout=10, expected_size=None):
+    def _punter_receive_block(self, timeout=10, expected_size=None, first_data=False):
         """
         Empfängt einen Punter Block
         
@@ -2457,7 +2657,10 @@ class FileTransfer:
             return None
         
         # Prüfe ob es ACK oder GOO ist (überspringen)
-        if bytes(initial) == b'ACK' or bytes(initial) == b'GOO':
+        # Echtes C64-BBS schickt oft mehrere ACKs (GOOACKACKACK...)
+        skips = 0
+        while (bytes(initial) == b'ACK' or bytes(initial) == b'GOO') and skips < 20:
+            skips += 1
             self.punter_log(f"    [SKIP] Skipped {bytes(initial)}")
             # Lese nächste 3 Bytes für Block-Header Start
             initial = bytearray()
@@ -2499,7 +2702,13 @@ class FileTransfer:
         self.punter_log(f"    Block header parsed: add={additive:04X} cyc={cyclic:04X} next={next_size} idx={block_index:04X} last={is_last}")
         
         # Bestimme wie viele Bytes wir lesen müssen
-        if expected_size is not None and expected_size > 7:
+        if first_data:
+            # Erster Block der Datenphase:
+            #  Original-C1 (echtes C64-BBS / neues CBase): nur 7-Byte-Header,
+            #    next_size = Groesse des ersten Datenblocks
+            #  altes CBase: 8 Bytes mit next_size = 0
+            target_size = 8 if next_size == 0 else 7
+        elif expected_size is not None and expected_size > 7:
             # Verwende expected_size aus vorherigem Block
             target_size = expected_size
         else:
@@ -2583,7 +2792,7 @@ class FileTransfer:
     # MULTI-PUNTER SUPPORT
     # ==================================================================================
     
-    def _punter_send_multi(self, filepaths, callback=None):
+    def _punter_send_multi_legacy(self, filepaths, callback=None):
         """
         Punter Batch Send - Sendet mehrere Dateien
         
@@ -3271,10 +3480,11 @@ class FileTransfer:
                 eot_count = 0
                 continue
             
-            # EOT zählen (End-Marker: 16× TAB + 16× EOT + CR)
+            # EOT zählen (End-Marker CBase alt: 16×TAB + 16×EOT + CR,
+            #             echtes C64-BBS: 12×TAB + 6×EOT + 6×CAN)
             if byte == 0x04 and tab_count >= 10:
                 eot_count += 1
-                if eot_count >= 10:
+                if eot_count >= 4:
                     self.log(f"    END MARKER detected!")
                     return 'END'
                 continue
@@ -3360,7 +3570,7 @@ class FileTransfer:
             
             # Sende GOOs bis BBS antwortet (wie am Transfer-Start)
             got_response = False
-            for attempt in range(5):
+            for attempt in range(10):
                 self._punter_send_code(self.PUNTER_GOO)
                 time.sleep(0.15)
                 
@@ -3393,7 +3603,7 @@ class FileTransfer:
             max_retries = 3
             block1 = None
             for retry in range(max_retries):
-                block1 = self._punter_receive_block(timeout=15)
+                block1 = self._punter_receive_block(timeout=15, expected_size=8)
                 if block1 is not None:
                     break  # Erfolg!
                 
@@ -3466,7 +3676,7 @@ class FileTransfer:
             # Empfange Block2 (identisch: 8 Bytes) - mit Retry bei Checksum-Fehler
             block2 = None
             for retry in range(max_retries):
-                block2 = self._punter_receive_block(timeout=15)
+                block2 = self._punter_receive_block(timeout=15, first_data=True)
                 if block2 is not None:
                     break  # Erfolg!
                 
