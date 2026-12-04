@@ -4988,21 +4988,28 @@ class BBSTerminal(tk.Tk):
         
         import os  # Import hier für beide Pfade!
         
-        # Protokoll wie gewaehlt verwenden - KEIN Herunterstufen mehr.
-        # Frueher wurde "YModem + 1 File" still auf XModem-1K umgebogen; mit
-        # einer YMODEM/XYMODEM-Gegenstelle kam dann bei Einzeldateien kein
-        # Transfer zustande (Empfaenger wartet auf YModem-Header Block 0).
-        # YModem schickt eine Einzeldatei korrekt als Batch-of-one mit Header.
-        # Wer reines XModem-1K braucht, waehlt es direkt im Protokollmenue.
+        # Smart Protocol Detection:
+        # - 1 File + YModem selected → Use XModem-1K (no header)
+        # - Multiple Files + YModem → Use YModem Batch (with headers)
         from file_transfer import TransferProtocol
-
+        
         original_protocol = self.current_protocol
-
-        upload_protocol = self.current_protocol
-        filepath = filepaths if num_files > 1 else filepaths[0]
-        is_multi = (num_files > 1)
-        if self.current_protocol == TransferProtocol.YMODEM:
-            debug_print(f"\n📤 YModem upload: {num_files} file(s) with header(s)")
+        
+        if num_files == 1 and self.current_protocol == TransferProtocol.YMODEM:
+            debug_print(f"\n📤 Single file upload: Using XModem-1K (no filename header)")
+            upload_protocol = TransferProtocol.XMODEM_1K  # Use Enum direkt!
+            filepath = filepaths[0]  # Single file
+            is_multi = False
+        elif num_files > 1 and self.current_protocol == TransferProtocol.YMODEM:
+            debug_print(f"\n📤 Batch upload: {num_files} files using YModem")
+            upload_protocol = TransferProtocol.YMODEM
+            filepath = filepaths  # List of files
+            is_multi = True
+        else:
+            # Use selected protocol as-is
+            upload_protocol = self.current_protocol
+            filepath = filepaths[0] if num_files == 1 else filepaths
+            is_multi = (num_files > 1)
         
         debug_print(f"Protocol: {upload_protocol}")
         if num_files == 1:

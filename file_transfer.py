@@ -1130,15 +1130,51 @@ class FileTransfer:
         total_files = len(files)
         self.log(f"Total files to send: {total_files}")
         
-        # YMODEM: IMMER mit Header (Block 0) senden - auch bei genau 1 Datei.
-        # Ein einzelnes File wird als YModem-Batch-of-one geschickt (Header +
-        # Daten + End-of-Batch-Nullheader). Das fruehere Herunterstufen auf
-        # XModem-1K (ohne Header) fuehrte dazu, dass mit einer YMODEM/XYMODEM-
-        # Gegenstelle kein Transfer zustande kam: der Empfaenger sendet 'C' und
-        # wartet auf Block 0, bekommt aber direkt Block 1. Wer reines XModem-1K
-        # will, waehlt es weiterhin separat im Protokollmenue.
-        self.log(f"✓ YModem mode: sending {total_files} file(s) with header(s)")
-        if True:
+        # Prüfe ob Single-File oder Batch
+        is_single_file = (total_files == 1)
+        
+        if is_single_file:
+            self.log("✓ Single file mode: Using XModem-1K (no header)")
+        else:
+            self.log("✓ Batch mode: Using YModem (with headers)")
+        
+        # SINGLE FILE: XModem-1K ohne Header
+        if is_single_file:
+            file_path = files[0]
+            
+            if not os.path.exists(file_path):
+                self.log(f"✗ ERROR: File not found: {file_path}")
+                if callback:
+                    callback(0, 0, f"Fehler: {file_path} nicht gefunden")
+                return False
+            
+            filename = os.path.basename(file_path)
+            filesize = os.path.getsize(file_path)
+            
+            self.log(f"\nFile: {filename}")
+            self.log(f"Size: {filesize} bytes")
+            
+            # Warte auf 'C' vom Empfänger
+            self.log("\nWaiting for receiver 'C'...")
+            if not self._wait_for_start_signal(timeout=60):
+                self.log("✗ Timeout waiting for 'C'")
+                return False
+            
+            # WICHTIG: Pause nach 'C' damit BBS bereit ist!
+            import time
+            time.sleep(2.0)
+            self.log("(2s pause for BBS to prepare)")
+            
+            # Sende Datei-Daten (XModem-1K, kein Header!)
+            self.log("\nSending file data (XModem-1K)...")
+            if not self._ymodem_send_data(file_path, filename, 1, 1, callback):
+                self.log("✗ Data send FAILED")
+                return False
+            
+            self.log("✓ File sent successfully")
+            
+        # BATCH: YModem mit Headers
+        else:
             for file_idx, file_path in enumerate(files):
                 if not os.path.exists(file_path):
                     self.log(f"✗ ERROR: File not found: {file_path}")
