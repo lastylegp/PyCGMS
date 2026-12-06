@@ -6008,7 +6008,9 @@ class BBSTerminal(TextSelectionMixin, tk.Tk):
         shift = (event.state & 0x1) != 0
         ctrl = (event.state & 0x4) != 0
         # Alt: Bit 0x20000 oder 0x40000 (NICHT 0x0008, das ist Num Lock!)
-        alt = bool(event.state & 0x20000) or bool(event.state & 0x40000)
+        # plus self.alt_pressed-Fallback (via on_alt_press/on_alt_release),
+        # da manche X11/WM-Kombis diese state-Bits nie setzen (Issue #3)
+        alt = bool(event.state & 0x20000) or bool(event.state & 0x40000) or getattr(self, 'alt_pressed', False)
 
         # Debug: Zeige event.state um Modifier-Bits zu analysieren
         debug_print(
@@ -6204,11 +6206,11 @@ class BBSTerminal(TextSelectionMixin, tk.Tk):
         if ctrl and not event.char and event.keysym in "0123456789":
             debug_print(f"  Using keysym for Ctrl+{event.keysym}")
             petscii_code = get_petscii_for_key(
-                event.keysym, event.keysym, shift, ctrl, False
+                event.keysym, event.keysym, shift, ctrl, alt
             )
         else:
             petscii_code = get_petscii_for_key(
-                event.char, event.keysym, shift, ctrl, False
+                event.char, event.keysym, shift, ctrl, alt
             )
 
         if petscii_code is not None:
