@@ -196,11 +196,19 @@ class PETSCIIScreenBuffer:
         """Löscht Zeichen vor Cursor (Backspace)"""
         if self.cursor_x > 0:
             self.cursor_x -= 1
-            cell = self.buffer[self.cursor_y][self.cursor_x]
-            cell.char = ' '
-            cell.fg_color = self.current_fg
-            cell.bg_color = self.current_bg
-            cell.reverse = False
+        elif self.cursor_y > 0:
+            # Issue #4: am Zeilenanfang zurueck in die vorherige (gewrappte)
+            # Zeile - wie C64-KERNAL und CCGMS/SyncTerm/CGTerm: Cursor ans
+            # Ende der vorherigen Zeile und dort loeschen.
+            self.cursor_y -= 1
+            self.cursor_x = self.width - 1
+        else:
+            return
+        cell = self.buffer[self.cursor_y][self.cursor_x]
+        cell.char = ' '
+        cell.fg_color = self.current_fg
+        cell.bg_color = self.current_bg
+        cell.reverse = False
             
     def insert_char(self):
         """Fügt Leerzeichen an Cursor-Position ein"""
