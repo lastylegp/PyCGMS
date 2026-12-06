@@ -727,12 +727,9 @@ ZIPCODE_TRACK_SECTOR_MAX = (
     (17, (31, 35)),  # Tracks 31-35: 17 sectors (0-16)
 )
 
-# End marker for ZipCode files
+# Legacy end marker accepted by zipcode_to_d64 (cbmconvert writes none)
 ZIPCODE_END_MARKER_TRACK = 26
 ZIPCODE_END_MARKER_SECTOR = 26
-
-# Final track/sector for each ZipCode file
-ZIPCODE_FINAL_TS = ((8, 10), (16, 10), (25, 17), (35, 8))
 
 
 def _zipcode_get_sectors_for_track(track):
@@ -844,6 +841,20 @@ def _zipcode_compress_block(data):
     return 0, data
 
 
+def d64_filename(name, *exts):
+    """Derive a D64 filename from an archive name.
+
+    Strips one of the given extensions (case-insensitive) and replaces spaces
+    with underscores. Dots inside the name are never treated as an extension.
+    """
+    lower = name.lower()
+    for ext in exts:
+        if lower.endswith(ext.lower()):
+            name = name[:-len(ext)]
+            break
+    return name.replace(' ', '_') + '.d64'
+
+
 def d64_to_zipcode(image_path, out_base, disk_id=None):
     """
     Convert a D64 image to 4 ZipCode files.
@@ -911,10 +922,6 @@ def _zipcode_write_file(image_fp, out_path, start_track, end_track, disk_id=None
                 track_flags = track | (flags << 6)
                 zip_fp.write(struct.pack('BB', track_flags, sector))
                 zip_fp.write(compressed)
-        
-        # Write end marker
-        track_flags = ZIPCODE_END_MARKER_TRACK | (1 << 6)
-        zip_fp.write(struct.pack('BB', track_flags, ZIPCODE_END_MARKER_SECTOR))
 
 
 def zipcode_to_d64(in_base, out_path):
@@ -938,12 +945,12 @@ def zipcode_to_d64(in_base, out_path):
         return 1
     
     with out_fp as image_fp:
-        for n in range(1, 5):
+        for n, (start_track, end_track) in enumerate(ZIPCODE_TRACK_RANGES, 1):
             part_name = "%d!%s" % (n, base_name)
             fname = os.path.join(base_dir, part_name) if base_dir else part_name
             
             try:
-                _zipcode_convert_file(fname, image_fp)
+                _zipcode_convert_file(fname, image_fp, start_track, end_track)
             except Exception as e:
                 print(f"{fname} is missing or invalid: {e}")
                 error_found = True
@@ -951,56 +958,81 @@ def zipcode_to_d64(in_base, out_path):
     return 1 if error_found else 0
 
 
-def _zipcode_convert_file(fname, image_fp):
-    """Convert a single ZipCode file to D64 blocks."""
+def _zipcode_convert_file(fname, image_fp, start_track, end_track):
+    """Convert one ZipCode part into its track range of a D64 image."""
     import struct
-    
+
     with open(fname, 'rb') as zip_fp:
-        (start_addr,) = struct.unpack('<H', zip_fp.read(2))
-        if start_addr == 0x03FE:
-            _ = zip_fp.read(2)  # disk ID
-        
+        header = zip_fp.read(2)
+        if len(header) != 2:
+            raise ValueError("missing ZipCode header")
+        if struct.unpack('<H', header)[0] == 0x03FE:
+            if len(zip_fp.read(2)) != 2:  # disk ID
+                raise ValueError("missing disk ID")
+
+        track = start_track
+        max_sect = _zipcode_get_sectors_for_track(track)
+        decoded = set()
+
         while True:
             val = zip_fp.read(2)
-            if len(val) == 0:
-                return
-            
-            data = bytes()
+            if not val:
+                break
+            if len(val) != 2:
+                raise ValueError("truncated sector header")
+
             track_flags, sector = struct.unpack('BB', val)
             flags = (track_flags & 0xC0) >> 6
-            track = track_flags & 0x3F
-            
-            if track > 35:
-                return  # End marker or invalid
-            
+            sec_track = track_flags & 0x3F
+
+            if (sec_track, sector) == (ZIPCODE_END_MARKER_TRACK, ZIPCODE_END_MARKER_SECTOR):
+                break  # end marker written by d64_to_zipcode
+            if sec_track != track or sector >= max_sect or sector in decoded:
+                raise ValueError("corrupt sector header")
+
             if flags == 0:
                 data = zip_fp.read(0x100)
-            
             elif flags == 1:
-                fill_byte = zip_fp.read(1)
-                data = fill_byte * 0x100
-            
+                data = zip_fp.read(1) * 0x100
             elif flags == 2:
+                data = bytearray()
                 while len(data) < 0x100:
-                    dlen, rep = struct.unpack('BB', zip_fp.read(2))
+                    hdr = zip_fp.read(2)
+                    if len(hdr) != 2:
+                        raise ValueError("truncated RLE data")
+                    dlen, rep = struct.unpack('BB', hdr)
                     zdata = zip_fp.read(dlen)
-                    
+                    if not dlen or len(zdata) != dlen:
+                        raise ValueError("truncated RLE data")
                     while zdata:
-                        b = zdata[0]
-                        if b == rep:
+                        if zdata[0] == rep:
+                            if len(zdata) < 3:
+                                raise ValueError("invalid RLE run")
                             data += bytes([zdata[2]]) * zdata[1]
                             zdata = zdata[3:]
                         else:
-                            data += bytes([b])
+                            data += bytes([zdata[0]])
                             zdata = zdata[1:]
-            
-            if len(data) == 256:
-                pos = _zipcode_block_start(track, sector)
-                image_fp.seek(pos)
-                image_fp.write(data)
-            
-            if (track, sector) in ZIPCODE_FINAL_TS:
-                break
+                data = bytes(data)
+            else:
+                raise ValueError("unknown compression flag")
+
+            if len(data) != 256:
+                raise ValueError("invalid sector length")
+
+            pos = _zipcode_block_start(track, sector)
+            image_fp.seek(pos)
+            image_fp.write(data)
+            decoded.add(sector)
+
+            if len(decoded) == max_sect:
+                track += 1
+                decoded = set()
+                if track <= end_track:
+                    max_sect = _zipcode_get_sectors_for_track(track)
+
+        if track != end_track + 1 or decoded:
+            raise ValueError("missing sectors")
 
 
 # ============================================================================
@@ -1054,123 +1086,135 @@ def _lnx_ascii_to_petscii_name(name):
     return bytes(out)
 
 
+def _lnx_read_num(buf, pos):
+    """Liest eine Zahl wie STARLYNX ReadNum und liefert (Wert, Position danach)."""
+    vlen = len(buf)
+    while pos < vlen and buf[pos] == 0x20:
+        pos += 1
+    start = pos
+    value = 0
+    while pos < vlen and 0x30 <= buf[pos] <= 0x39:
+        value = value * 10 + buf[pos] - 0x30
+        pos += 1
+    if start == pos:
+        raise ValueError("Zahl im LNX-Header erwartet")
+    while pos < vlen and buf[pos] == 0x20:
+        pos += 1
+    return value, pos
+
+
 def _lnx_parse(buf):
     """
-    Parst ein Lynx-Archiv.
-    
+    Parst ein Lynx-Archiv wie STARLYNX.PAS.
+
     Returns: (dir_blocks, num_files, signature, entries_list)
     """
     from dataclasses import dataclass
-    
+
     @dataclass
     class LynxEntry:
-        name: str
+        name: bytes
         blocks: int
         ftype: str
         last_bytes: int
         data_offset: int
         total_bytes: int
-    
-    v = buf
-    vlen = len(v)
-    
-    # DirBlocks-Zeile finden
-    dir_pos = None
-    for i in range(0x20, min(vlen - 3, 0x200)):
-        if v[i] == 0x0D and v[i + 1] == 0x20 and 0x30 <= v[i + 2] <= 0x39:
-            dir_pos = i
+        record_length: int = 0
+        side_sectors: int = 0
+
+    # Header wie STARLYNX suchen: 00 00 00 0D in den ersten 1024 Bytes.
+    header = 0
+    for i in range(min(1024, max(0, len(buf) - 3))):
+        if buf[i:i + 4] == b"\x00\x00\x00\x0d":
+            header = i + 4
             break
-    if dir_pos is None:
-        raise ValueError("DirBlocks-Zeile im LNX-Header nicht gefunden")
-    
-    i = dir_pos + 1
-    while i < vlen and v[i] == 0x20:
-        i += 1
-    dstart = i
-    while i < vlen and 0x30 <= v[i] <= 0x39:
-        i += 1
-    if dstart == i:
-        raise ValueError("DirBlocks-Zahl nicht gefunden")
-    dir_blocks = int(v[dstart:i].decode("ascii"))
-    
-    while i < vlen and v[i] == 0x20:
-        i += 1
-    sig_start = i
-    while i < vlen and v[i] != 0x0D:
-        i += 1
-    sig = v[sig_start:i].decode("ascii", errors="replace")
-    numline_cr = i
-    
-    # NumFiles lesen
-    j = numline_cr + 1
-    while j < vlen and v[j] == 0x20:
-        j += 1
-    nf_start = j
-    while j < vlen and 0x30 <= v[j] <= 0x39:
-        j += 1
-    if nf_start == j:
-        raise ValueError("NumFiles-Zahl nicht gefunden")
-    num_files = int(v[nf_start:j].decode("ascii"))
-    
-    while j < vlen and v[j] != 0x0D:
-        j += 1
-    pos = j + 1
-    
+
+    dir_blocks, pos = _lnx_read_num(buf, header)
+    if dir_blocks == 0:
+        raise ValueError("Ungueltige Blockzahl im LNX-Header")
+
+    creator_start = pos
+    cr = buf.find(b"\r", creator_start, creator_start + 30)
+    if cr < 0 or b"LYNX" not in buf[creator_start:cr]:
+        raise ValueError("Keine LYNX-Signatur im Header")
+    sig = buf[creator_start:cr].decode("ascii", errors="replace")
+
+    num_files, pos = _lnx_read_num(buf, cr + 1)
+    if num_files == 0:
+        raise ValueError("Keine Dateien im LNX-Archiv")
+    if pos >= len(buf) or buf[pos] != 0x0D:
+        raise ValueError("Ungueltiger LNX-Header")
+    pos += 1
+
     data_start = dir_blocks * 254
     entries = []
     cur_block = 0
-    
-    for fi in range(num_files):
-        # Dateiname
-        name_start = pos
-        while pos < vlen and v[pos] != 0x0D:
-            pos += 1
-        name_bytes = v[name_start:pos]
-        name = name_bytes.decode("ascii", errors="replace")
+
+    for _ in range(num_files):
+        cr = buf.find(b"\r", pos, pos + 17)
+        if cr < 0:
+            raise ValueError("Dateiname im LNX-Header zu lang")
+        name = buf[pos:cr]
+        pos = cr + 1
+
+        blocks, pos = _lnx_read_num(buf, pos)
+        if pos >= len(buf) or buf[pos] != 0x0D:
+            raise ValueError("Ungueltiger LNX-Eintrag")
         pos += 1
-        
-        # Blocks
-        k = pos
-        while k < vlen and v[k] == 0x20:
-            k += 1
-        bstart = k
-        while k < vlen and 0x30 <= v[k] <= 0x39:
-            k += 1
-        blocks = int(v[bstart:k].decode("ascii"))
-        while k < vlen and v[k] != 0x0D:
-            k += 1
-        pos = k + 1
-        
-        # Typ
-        ftype_ch = chr(v[pos])
+
+        if pos + 1 >= len(buf) or buf[pos + 1] != 0x0D:
+            raise ValueError("Ungueltiger LNX-Eintrag")
+        ftype = chr(buf[pos])  # unbekannter Typ -> DEL (wie cbmconvert)
         pos += 2
-        
-        # LastBytes
-        k = pos
-        while k < vlen and v[k] == 0x20:
-            k += 1
-        lbstart = k
-        while k < vlen and 0x30 <= v[k] <= 0x39:
-            k += 1
-        last_bytes = int(v[lbstart:k].decode("ascii"))
-        while k < vlen and v[k] != 0x0D:
-            k += 1
-        pos = k + 1
-        
-        total_bytes = (blocks - 1) * 254 + last_bytes
-        data_offset = data_start + cur_block * 254
-        cur_block += blocks
-        
+
+        record_length = 0
+        side_sectors = 0
+        if ftype == 'R':
+            record_length, pos = _lnx_read_num(buf, pos)
+            if pos >= len(buf) or buf[pos] != 0x0D:
+                raise ValueError("Ungueltiger LNX-Eintrag")
+            pos += 1
+            # Lynx stores the side sectors inside the file (cbmconvert lynx.c).
+            side_sectors = (blocks + 119) // 121
+            if not (121 * side_sectors - 119 <= blocks <= 121 * side_sectors):
+                raise ValueError("Ungueltige REL-Blockzahl im LNX-Header")
+
+        last_bytes, pos = _lnx_read_num(buf, pos)
+        if pos >= len(buf) or buf[pos] != 0x0D:
+            raise ValueError("Ungueltiger LNX-Eintrag")
+        pos += 1
+
+        if (blocks and last_bytes < 2) or last_bytes == 1 or (not blocks and last_bytes):
+            raise ValueError("Ungueltige Dateilaenge im LNX-Header")
+
+        # cbmconvert: length = last_bytes + data_blocks * 254 - 255
+        data_blocks = blocks - side_sectors
+        total_bytes = 0 if data_blocks == 0 else last_bytes + data_blocks * 254 - 255
+        if total_bytes < 0:
+            raise ValueError("Ungueltige Dateilaenge im LNX-Header")
+
         entries.append(LynxEntry(
             name=name,
             blocks=blocks,
-            ftype=ftype_ch.upper(),
+            ftype=ftype,
             last_bytes=last_bytes,
-            data_offset=data_offset,
+            data_offset=data_start + (cur_block + side_sectors) * 254,
             total_bytes=total_bytes,
+            record_length=record_length,
+            side_sectors=side_sectors,
         ))
-    
+        cur_block += blocks
+
     return dir_blocks, num_files, sig, entries
+
+
+def is_lnx_archive(buf):
+    """Cheap content check: 00 00 00 0D followed by a LYNX signature."""
+    for i in range(min(1024, max(0, len(buf) - 3))):
+        if buf[i:i + 4] == b"\x00\x00\x00\x0d":
+            cr = buf.find(b"\r", i + 4, i + 34)
+            return cr >= 0 and b"LYNX" in buf[i + 4:cr]
+    return False
 
 
 def _lnx_build_d64(entries, buf, diskname="LYNX-DISK"):
@@ -1234,57 +1278,71 @@ def _lnx_build_d64(entries, buf, diskname="LYNX-DISK"):
     
     for idx, e in enumerate(entries):
         start = e.data_offset
-        end = start + e.total_bytes
-        file_data = buf[start:end]
+        file_data = buf[start:start + e.total_bytes]
         
         n_sectors = (len(file_data) + 253) // 254
-        if len(free_ts) < n_sectors:
+        ss_blocks = e.side_sectors
+        if not ss_blocks and e.ftype == 'R' and n_sectors:
+            raise ValueError("REL-Datei ohne Side Sectors im LNX-Header.")
+        if len(free_ts) < n_sectors + ss_blocks:
             raise ValueError("Nicht genug Platz im D64-Image.")
         
         allocated = free_ts[:n_sectors]
         free_ts = free_ts[n_sectors:]
+        ss_alloc = free_ts[:ss_blocks]
+        free_ts = free_ts[ss_blocks:]
+        for ts in ss_alloc:
+            used_ts.add(ts)
         
         for si in range(n_sectors):
             t, s = allocated[si]
             used_ts.add((t, s))
             off = _lnx_ts_to_offset(t, s)
-            chunk_start = si * 254
-            chunk_end = min(chunk_start + 254, len(file_data))
-            chunk = file_data[chunk_start:chunk_end]
+            chunk = file_data[si * 254:(si + 1) * 254]
             
             if si < n_sectors - 1:
                 nt, ns = allocated[si + 1]
                 image[off + 0] = nt
                 image[off + 1] = ns
-                image[off + 2:off + 2 + len(chunk)] = chunk
             else:
                 image[off + 0] = 0
-                used = len(chunk)
-                eof_pos = 1 + used
-                if eof_pos > 255:
-                    eof_pos = 255
-                image[off + 1] = eof_pos
-                image[off + 2:off + 2 + used] = chunk
+                image[off + 1] = len(chunk) + 1
+            image[off + 2:off + 2 + len(chunk)] = chunk
+
+        for ss, ts in enumerate(ss_alloc):
+            off = _lnx_ts_to_offset(*ts)
+            if ss + 1 < len(ss_alloc):
+                image[off], image[off + 1] = ss_alloc[ss + 1]
+            else:
+                image[off + 1] = 15 + 2 * (n_sectors % 120)
+            image[off + 2] = ss
+            image[off + 3] = e.record_length
+            for i, ss_ts in enumerate(ss_alloc):
+                image[off + 4 + i * 2], image[off + 5 + i * 2] = ss_ts
+            for i in range(120):
+                data_index = ss * 120 + i
+                if data_index < n_sectors:
+                    image[off + 16 + i * 2], image[off + 17 + i * 2] = allocated[data_index]
         
         dir_sec_index = idx // 8
         entry_index = idx % 8
-        dtrack = 18
-        dsector = dir_sectors[dir_sec_index]
-        d_off = _lnx_ts_to_offset(dtrack, dsector)
+        d_off = _lnx_ts_to_offset(18, dir_sectors[dir_sec_index])
         
         entry_off = d_off + entry_index * 32
-        file_type_byte = 0x80 | 0x20 | 0x02  # PRG
-        image[entry_off + 2] = file_type_byte
+        attr = {"D": 0, "S": 1, "P": 2, "U": 3, "R": 4}.get(e.ftype, 0)
+        image[entry_off + 2] = 0x80 | attr
         
-        first_t, first_s = allocated[0]
-        image[entry_off + 3] = first_t
-        image[entry_off + 4] = first_s
+        if allocated:
+            image[entry_off + 3], image[entry_off + 4] = allocated[0]
+        if ss_alloc:
+            image[entry_off + 21], image[entry_off + 22] = ss_alloc[0]
+            image[entry_off + 23] = e.record_length
         
-        name_bytes = _lnx_ascii_to_petscii_name(e.name)
-        image[entry_off + 5: entry_off + 21] = name_bytes
+        image[entry_off + 5: entry_off + 21] = e.name[:16].ljust(16, b"\xA0")
         
-        image[entry_off + 30] = n_sectors & 0xFF
-        image[entry_off + 31] = (n_sectors >> 8) & 0xFF
+        total_blocks = n_sectors + ss_blocks
+        image[entry_off + 30] = total_blocks & 0xFF
+        image[entry_off + 31] = (total_blocks >> 8) & 0xFF
     
     # BAM füllen
     bam_ptr = bam_off + 0x04

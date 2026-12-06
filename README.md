@@ -69,6 +69,11 @@ Place these files in the same directory as the terminal:
 python bbs_terminal.py
 ```
 
+Connect directly to a phonebook entry (fuzzy match; uncertain matches ask for confirmation):
+```bash
+./bbs_terminal.py --connect rapidfire
+```
+
 Or use the launcher script:
 ```bash
 python run_terminal.py
@@ -94,6 +99,10 @@ python run_terminal.py
 | **Ctrl+1-8** | C64 basic colors |
 | **Alt+1-8** | C64 extended colors |
 | **Ctrl+Alt+F1-F10** | Send hotkey macro |
+
+### Copy to Clipboard
+
+selecting text with the left mouse and right clicking will copy the selected text to the clipboard.
 
 ### C64 Keyboard Mapping
 
