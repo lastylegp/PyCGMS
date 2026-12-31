@@ -17,6 +17,7 @@ import struct
 import zlib
 import time
 import datetime
+from socket import timeout as _socket_timeout
 
 # Protocol Constants
 MAGIC = b'TB'  # TurboBlock
@@ -31,6 +32,10 @@ CMD_CAN = b'TBCAN'  # Cancel transfer
 BLOCK_SIZE = 4096  # 4 KB blocks
 WINDOW_SIZE = 8  # 8 blocks without ACK = 32 KB pipeline
 MAX_RETRIES = 16
+
+
+class _NotEscaped(Exception):
+    """einzelnes 0xFF gefunden: diese Gegenseite verdoppelt 0xFF nicht"""
 
 
 class TurboModem:
@@ -50,7 +55,12 @@ class TurboModem:
         self.telnet_unescape = telnet_unescape
         self.debug_log = []
         self._raw_sock = None      # Direct socket for fast transfers
-        self._drain_buf = bytearray()  # Drained queue data
+        self._drain_buf = bytearray()  # Empfangen, aber noch nicht verbraucht (roh, wie auf der Leitung)
+        self._tap = None               # Mitschnitt, solange die 0xFF-Verdopplung noch nicht feststeht
+        self._esc_known = False        # 0xFF-Verdopplung der Gegenseite ist sicher erkannt
+        self._timed_out = False
+        self._closed = False           # Verbindung ist weg
+        self.cancel_check = None       # Funktion: True = User hat Abbrechen gedrueckt
         
         self.stats = {
             'blocks_sent': 0,
@@ -98,6 +108,29 @@ class TurboModem:
         if self.debug and self.debug_log:
             self.save_debug_log()
     
+    @staticmethod
+    def _progress(callback, *args):
+        """Fortschritt melden; ein Fehler im Fenster (z.B. schon geschlossen) darf den Transfer nicht abbrechen"""
+        if callback:
+            try:
+                callback(*args)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _safe_name(name):
+        """C64-Namen enthalten oft / ? : * - unter Windows als Dateiname verboten"""
+        name = ''.join('_' if c in '<>:"/\\|?*' or ord(c) < 32 else c for c in name).strip().rstrip('. ')
+        return name[:120] or 'download.prg'
+
+    def _bbs_uses_telnet(self):
+        """True wenn das BBS Telnet spricht (IAC beim Connect gesehen).
+        Verbindungen ohne Erkennung behalten das alte Verhalten (Telnet an)."""
+        detected = getattr(self.conn, 'telnet_detected', None)
+        if detected is None:
+            return True
+        return bool(detected)
+
     def _send(self, data):
         """Send data - works with both Socket and BBSTelnetClient"""
         self.log(f"_send: {len(data)} bytes - {data[:20].hex() if len(data) > 20 else data.hex()}")
@@ -251,7 +284,11 @@ class TurboModem:
         
         # Stop receive thread
         self.conn.running = False
-        time.sleep(0.6)  # Wait for thread to finish current recv (timeout=0.5)
+        old = getattr(self.conn, 'receive_thread', None)
+        if old is not None and old.is_alive():
+            old.join(timeout=2.0)  # der Thread liest hoechstens noch 0.5s
+        else:
+            time.sleep(0.6)
         
         # Drain queue + read_buffer into our own buffer
         self._drain_buf = bytearray()
@@ -313,11 +350,19 @@ class TurboModem:
         
         self._raw_sock = None
         
+        if self._closed or not getattr(self.conn, 'socket', None) or not getattr(self.conn, 'connected', True):
+            self.log("_stop_fast_recv: connection is gone")
+            if hasattr(self.conn, 'connected'):
+                self.conn.connected = False
+            return
+        
         # Restart receive thread
         self.conn.running = True
         import threading
         if hasattr(self.conn, '_receive_loop'):
             t = threading.Thread(target=self.conn._receive_loop, daemon=True)
+            if hasattr(self.conn, 'receive_thread'):
+                self.conn.receive_thread = t
             t.start()
             self.log("_stop_fast_recv: receive thread restarted")
     
@@ -330,6 +375,98 @@ class TurboModem:
             return self._recv_exact_unesc(size, timeout)
         return self._recv_exact(size, timeout)
     
+    def _take(self, size):
+        """size Datenbytes aus dem Rohpuffer nehmen, None wenn noch welche fehlen"""
+        raw = self._drain_buf
+        if not self.telnet_unescape or raw.find(0xFF, 0, size) < 0:
+            if len(raw) < size:
+                return None
+            out, used = bytes(raw[:size]), size
+        else:
+            out, used, n = bytearray(), 0, len(raw)
+            while len(out) < size:
+                if used >= n:
+                    return None
+                if raw[used] != 0xFF:
+                    j = raw.find(0xFF, used, used + size - len(out))
+                    if j < 0:
+                        j = min(n, used + size - len(out))
+                    out += raw[used:j]
+                    used = j
+                    continue
+                if used + 1 >= n:
+                    return None
+                c = raw[used + 1]
+                if c == 0xFF:
+                    out.append(0xFF)
+                    used += 2
+                elif 0xFB <= c <= 0xFE:     # IAC WILL/WONT/DO/DONT + Option
+                    if used + 2 >= n:
+                        return None
+                    used += 3
+                elif self._tap is not None:
+                    raise _NotEscaped()
+                else:
+                    used += 2
+            out = bytes(out)
+        if self._tap is not None:
+            self._tap += raw[:used]
+        del raw[:used]
+        return out
+    
+    def _detect(self, parse, timeout=30):
+        """parse(timeout) ausfuehren und dabei erkennen, ob die Gegenseite 0xFF verdoppelt.
+        
+        AmiExpress und CBase verdoppeln beim Senden, andere nicht - und zwar unabhaengig davon, ob das
+        BBS sonst Telnet spricht. Massgeblich ist die CRC-32: passt sie nicht, wird derselbe
+        Abschnitt noch einmal andersherum gelesen."""
+        if not self._raw_sock or self._esc_known:
+            return parse(timeout)
+        end = time.time() + timeout
+        wrong = 0
+        while True:
+            self._tap, self._timed_out = bytearray(), False
+            try:
+                result = parse(4)
+            except _NotEscaped:
+                result = None
+            tap, self._tap = bytes(self._tap), None
+            if result:
+                if b'\xff' in tap:
+                    self._esc_known = True
+                    self.log(f"0xFF doubling detected: {self.telnet_unescape}")
+                return result
+            self._drain_buf[:0] = tap
+            wrong += not self._timed_out
+            if self._closed or wrong > 4 or time.time() > end:
+                return None
+            self.telnet_unescape = not self.telnet_unescape
+    
+    def _cancelled(self):
+        try:
+            return bool(self.cancel_check and self.cancel_check())
+        except Exception:
+            return False
+    
+    def _abort_receive(self):
+        """TBCAN senden und wegwerfen, was das BBS noch schickt - sonst landet es als Zeichenmuell im Terminal"""
+        self._send(CMD_CAN)
+        if not self._raw_sock:
+            return
+        end = time.time() + 20
+        while time.time() < end and not self._closed:
+            head = self._recv_exact(2, timeout=2)
+            if head is None:
+                return                                  # Leitung ist still
+            if head != MAGIC:
+                self._drain_buf[:0] = head              # Text vom BBS: gehoert dem Terminal
+                if b'TB' not in self._drain_buf[:8192] and len(self._drain_buf) < 2048:
+                    return
+                break
+            if self._recv_exact(6, timeout=5) is None or self._recv_exact(BLOCK_SIZE + 4, timeout=5) is None:
+                break
+        self._flush_receive_buffer()                    # aus dem Takt: alles bis zur Stille verwerfen
+    
     def _recv_exact(self, size, timeout=3.0):
         """
         Empfängt exakt 'size' Bytes
@@ -341,92 +478,28 @@ class TurboModem:
         
         # FAST PATH: Direct socket (during file transfer)
         if self._raw_sock:
-            data = bytearray()
-            # First use drained queue data (already clean/unescaped from drain)
-            if self._drain_buf:
-                take = min(len(self._drain_buf), size)
-                data.extend(self._drain_buf[:take])
-                del self._drain_buf[:take]
-                if len(data) >= size:
-                    return bytes(data[:size])
-            
             end_time = time.time() + timeout
-            while len(data) < size:
+            while True:
+                data = self._take(size)
+                if data is not None:
+                    return data
                 remaining = end_time - time.time()
                 if remaining <= 0:
                     self.stats['timeouts'] += 1
-                    return None
+                    self._timed_out = True
+                    return None      # was schon da ist, bleibt im Puffer
                 try:
                     self._raw_sock.settimeout(min(remaining, 2.0))
-                    # Read extra to account for IAC sequences that expand data
-                    want = size - len(data)
-                    chunk = self._raw_sock.recv(want + 128)
-                    if not chunk:
-                        return None
-                    
-                    if not self.telnet_unescape:
-                        data.extend(chunk)
-                    else:
-                        # IAC-aware processing
-                        i = 0
-                        while i < len(chunk):
-                            b = chunk[i]
-                            if b == 0xFF:
-                                if i + 1 >= len(chunk):
-                                    # 0xFF at end of chunk - need more data
-                                    # Save it and read more next iteration
-                                    self._raw_sock.settimeout(2.0)
-                                    try:
-                                        more = self._raw_sock.recv(16)
-                                        if more:
-                                            chunk = chunk[i:] + more
-                                            i = 0
-                                            continue
-                                    except Exception:
-                                        pass
-                                    # Can't get more, treat as data byte
-                                    data.append(0xFF)
-                                    i += 1
-                                elif chunk[i+1] == 0xFF:
-                                    # Escaped 0xFF → single 0xFF
-                                    data.append(0xFF)
-                                    i += 2
-                                elif chunk[i+1] in (0xFB, 0xFC, 0xFD, 0xFE):
-                                    # IAC WILL/WONT/DO/DONT + option = 3 bytes
-                                    if i + 2 >= len(chunk):
-                                        # Need more data for option byte
-                                        self._raw_sock.settimeout(2.0)
-                                        try:
-                                            more = self._raw_sock.recv(16)
-                                            if more:
-                                                chunk = chunk[i:] + more
-                                                i = 0
-                                                continue
-                                        except Exception:
-                                            pass
-                                        i = len(chunk)  # skip rest
-                                    else:
-                                        i += 3  # skip IAC cmd option
-                                else:
-                                    # Unknown IAC sequence, skip 2 bytes
-                                    i += 2
-                            else:
-                                # Fast copy run of non-0xFF bytes
-                                j = i + 1
-                                while j < len(chunk) and chunk[j] != 0xFF:
-                                    j += 1
-                                data.extend(chunk[i:j])
-                                i = j
-                except Exception:
-                    if time.time() >= end_time:
-                        self.stats['timeouts'] += 1
-                        return None
-            
-            # If we got more than needed, save excess to drain buffer
-            if len(data) > size:
-                self._drain_buf = bytearray(data[size:]) + self._drain_buf
-                return bytes(data[:size])
-            return bytes(data)
+                    chunk = self._raw_sock.recv(size + 128)
+                except (TimeoutError, _socket_timeout, BlockingIOError, InterruptedError):
+                    continue
+                except (OSError, AttributeError) as e:
+                    self.log(f"_recv_exact: connection lost: {e}")
+                    chunk = b''
+                if not chunk:
+                    self._closed = True
+                    return None
+                self._drain_buf.extend(chunk)
         
         # Nur bei großen Requests loggen (Block-Daten)
         if size > 100:
@@ -584,6 +657,8 @@ class TurboModem:
             # Versuche ein Byte zu lesen
             byte = self._recv_exact(1, timeout=1)
             if not byte:
+                if self._closed:
+                    break
                 continue
             
             buffer.append(byte[0])
@@ -1383,9 +1458,10 @@ class TurboModem:
             self._start_fast_recv()
             fast_mode = self._raw_sock is not None
             if fast_mode:
-                # Enable telnet_unescape for BBS mode
-                self.telnet_unescape = True
-                print(f"### Upload: Direct socket active, telnet_escape=True ###")
+                # 0xFF-Escaping NUR bei Telnet-BBS (AmiExpress).
+                # Rohe TCP-BBS (CBase) würden doppelte 0xFF als Daten speichern!
+                self.telnet_unescape = self._bbs_uses_telnet()
+                print(f"### Upload: Direct socket active, telnet_escape={self.telnet_unescape} ###")
         
         try:
             # Buffer leeren
@@ -1399,7 +1475,13 @@ class TurboModem:
             while True:
                 # Wait for REQUEST
                 self.log("Waiting for TBRQ...")
-                req = self._wait_for_pattern(CMD_REQUEST, timeout=60)
+                if queue or not self._raw_sock:
+                    req = self._wait_for_pattern(CMD_REQUEST, timeout=60)
+                else:
+                    req = self._wait_last_request()
+                    if req is None:
+                        self.log("No further TBRQ - BBS is done")
+                        break
                 
                 if req != CMD_REQUEST:
                     self.log(f"Expected TBRQ, got {req}")
@@ -1453,6 +1535,20 @@ class TurboModem:
             self.save_debug_log(logpath)
             print(f"### Upload debug log: {logpath} ({len(self.debug_log)} entries) ###")
             self._stop_fast_recv()
+    
+    def _wait_last_request(self, quiet=4.0):
+        """Nach der letzten Datei: AmiExpress fragt mit TBRQ nach der naechsten, CBase nimmt nur eine
+        Datei und macht gleich mit Text weiter. Den Text bekommt das Terminal zurueck."""
+        while True:
+            head = self._recv_exact(4, timeout=quiet)
+            if head is None or head == CMD_REQUEST:
+                return head
+            if head == CMD_ACK:                 # Fenster-ACKs, die noch unterwegs waren
+                if self._recv_exact(1, timeout=quiet) is None:
+                    return None
+                continue
+            self._drain_buf[:0] = head
+            return None
     
     def _send_file_after_request(self, filepath, filesize, filename, callback=None):
         """Interne Methode: Sendet TBOK + Daten STREAMING (nach TBRQ bereits empfangen)"""
@@ -1600,7 +1696,10 @@ class TurboModem:
             self._send_with_escape(CMD_EOT)
             
             # Wait for final ACK (5 bytes: TBAC + bitmap)
-            final_ack = self._recv(5, timeout=10)
+            final_ack = self._recv(5, timeout=30)
+            while final_ack and final_ack[:4] == CMD_REQUEST:      # verspaetetes TBRQ vom Anfang
+                rest = self._recv(4, timeout=30)
+                final_ack = final_ack[4:] + rest if rest else None
             self.log(f"Final ACK: {final_ack}")
             
             self.stats['bytes_transferred'] += filesize
@@ -1660,9 +1759,8 @@ class TurboModem:
         print(f"### telnet_unescape: {self.telnet_unescape} ###")
         if fast_mode:
             self.log("Using DIRECT SOCKET (fast mode)")
-            if not self.telnet_unescape:
-                self.telnet_unescape = True
-                self.log("Auto-enabled Telnet unescaping (BBS connection detected)")
+            # AmiExpress UND CBase verdoppeln 0xFF beim Senden. Damit anfangen, _detect() prueft es nach.
+            self.telnet_unescape = True
         
         try:
             return self._receive_files_impl(target_dir, callback, max_files)
@@ -1700,6 +1798,8 @@ class TurboModem:
             
             # Wait for OK or END
             response = self._recv(4, timeout=30)
+            if response is None and self._closed:
+                break
             print(f"### Got response: {response} ###")
             
             if response == CMD_END:
@@ -1738,71 +1838,65 @@ class TurboModem:
         """Interne Methode: Empfängt Dateidaten nach TBOK - STREAMING MODE"""
         import os
         
-        # Receive filesize
-        filesize_bytes = self._recv(8, timeout=10)
-        if not filesize_bytes:
-            return (False, None)
-        filesize = struct.unpack('>Q', filesize_bytes)[0]
+        def start(timeout):
+            """Filesize(8) + FilenameLen(2) + Filename(N) + erster Block"""
+            head = self._recv(10, timeout)
+            if not head:
+                return None
+            size, name_len = struct.unpack('>QH', head)
+            if not 0 < name_len <= 512 or size > 1 << 40:
+                return None
+            name = self._recv(name_len, timeout)
+            if not name:
+                return None
+            if size == 0:
+                return size, name, b''
+            block = self.receive_block(timeout)
+            return (size, name, block[1]) if block and block[0] == 1 else None
         
-        # Receive filename length
-        filename_len_bytes = self._recv(2, timeout=10)
-        if not filename_len_bytes:
+        first = self._detect(start)
+        if not first:
+            self.log("Header or first block not readable")
+            print("### Header or first block not readable ###")
+            self._abort_receive()
             return (False, None)
-        filename_len = struct.unpack('>H', filename_len_bytes)[0]
-        
-        # Receive filename
-        filename_bytes = self._recv(filename_len, timeout=10)
-        if not filename_bytes:
-            return (False, None)
-        filename = filename_bytes.decode('utf-8', errors='replace')
+        filesize, filename_bytes, data = first
+        filename = self._safe_name(filename_bytes.decode('utf-8', errors='replace'))
         
         self.log(f"Receiving: {filename} ({filesize:,} bytes)")
         print(f"### Receiving: {filename} ({filesize:,} bytes) ###")
         
         filepath = os.path.join(target_dir, filename)
+        partpath = filepath + '.part'
+        self._progress(callback, 0, filesize, "Starting...", filename)
         
-        if callback:
-            callback(0, filesize, "Starting...", filename)
-        
-        total_blocks = (filesize + BLOCK_SIZE - 1) // BLOCK_SIZE
-        if total_blocks == 0:
-            total_blocks = 1
-        
+        total_blocks = max(1, (filesize + BLOCK_SIZE - 1) // BLOCK_SIZE)
         bytes_received = 0
         blocks_written = 0
-        
         self.log(f"STREAMING receive: {total_blocks} blocks of {BLOCK_SIZE} bytes")
         
-        with open(filepath, 'wb') as f:
+        failed = None
+        with open(partpath, 'wb') as f:
             while bytes_received < filesize:
-                result = self.receive_block(timeout=30)
-                if not result:
-                    self.log(f"Block receive failed at block {blocks_written + 1}")
-                    print(f"### Block receive FAILED at block {blocks_written + 1}, {bytes_received}/{filesize} ###")
-                    # Try a few more times
-                    retries = 0
-                    while retries < 3 and not result:
-                        retries += 1
-                        self.log(f"Retry {retries}/3...")
-                        result = self.receive_block(timeout=30)
-                    if not result:
-                        self._send(CMD_CAN)
-                        return (False, None)
+                if data is None:
+                    if self._cancelled():
+                        failed = "cancelled by user"
+                        break
+                    result = self._detect(self.receive_block)
+                    if not result or result[0] != blocks_written + 1:
+                        failed = f"block {blocks_written + 1} failed"
+                        break
+                    data = result[1]
                 
-                bn, data = result
-                
-                # Truncate last block if needed
-                remaining = filesize - bytes_received
-                if len(data) > remaining:
-                    data = data[:remaining]
-                
+                data = data[:filesize - bytes_received]     # letzter Block ist aufgefuellt
                 f.write(data)
                 bytes_received += len(data)
                 blocks_written += 1
+                data = None
                 
                 # Progress callback every 8 blocks
-                if callback and (blocks_written % 8 == 0 or bytes_received >= filesize):
-                    callback(bytes_received, filesize, f"Received {bytes_received // 1024} KB", filename)
+                if blocks_written % 8 == 0 or bytes_received >= filesize:
+                    self._progress(callback, bytes_received, filesize, f"Received {bytes_received // 1024} KB", filename)
                 
                 # Console progress every 256 blocks (~1MB)
                 if blocks_written % 256 == 0 or bytes_received >= filesize:
@@ -1811,6 +1905,17 @@ class TurboModem:
                     pct = bytes_received * 100 / filesize if filesize > 0 else 0
                     print(f"### {blocks_written}/{total_blocks} blocks  {bytes_received//1024}KB/{filesize//1024}KB ({pct:.1f}%) {speed:.1f}KB/s ###")
         
+        if failed:
+            self.log(f"Receive failed: {failed} ({bytes_received}/{filesize})")
+            print(f"### Receive FAILED: {failed}, {bytes_received}/{filesize} ###")
+            self._abort_receive()
+            try:
+                os.remove(partpath)
+            except OSError:
+                pass
+            return (False, None)
+        
+        os.replace(partpath, filepath)
         self.log(f"File complete: {bytes_received} bytes in {blocks_written} blocks")
         print(f"### File complete: {filename} ({bytes_received:,} bytes) ###")
         
@@ -1824,10 +1929,7 @@ class TurboModem:
             self.log(f"Expected EOT, got: {eot}")
         
         self.stats['bytes_transferred'] += bytes_received
-        
-        if callback:
-            callback(bytes_received, filesize, "Complete", filename)
-        
+        self._progress(callback, bytes_received, filesize, "Complete", filename)
         return (True, filepath)
 
 

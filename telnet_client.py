@@ -99,6 +99,8 @@ class BBSTelnetClient:
         self.receive_queue = Queue()
         self.read_buffer = bytearray()  # Buffer für partial reads (xmodem)
         self.running = False
+        self.telnet_detected = False    # BBS hat beim Connect Telnet-Befehle geschickt (AmiExpress: ja, CBase: nein)
+        self._telnet_probe = b''
         
     def connect(self):
         """Verbindet zum BBS"""
@@ -271,6 +273,11 @@ class BBSTelnetClient:
                     # Verbindung geschlossen
                     self.connected = False
                     break
+                
+                # Telnet-Aushandlung (IAC WILL/WONT/DO/DONT) kommt immer ganz am Anfang der Verbindung
+                if not self.telnet_detected and len(self._telnet_probe) < 2048:
+                    self._telnet_probe += data[:2048]
+                    self.telnet_detected = any(bytes((0xFF, c)) in self._telnet_probe for c in (0xFB, 0xFC, 0xFD, 0xFE))
                 
                 # DEBUG: Log empfangene Daten
                 if len(data) <= 20:

@@ -1921,6 +1921,7 @@ class BBSEditDialog(tk.Toplevel):
                 TransferProtocol.RAWTCP,  # 🚀 MAX SPEED (LAN)
                 TransferProtocol.TURBOMODEM,  # ⚡ ULTRA FAST!
                 TransferProtocol.ZMODEM,  # 📡 Standard BBS
+                TransferProtocol.HMODEM,  # HandyTerm (C64)
                 TransferProtocol.PUNTER,  # 📦 Multi-File
                 TransferProtocol.XMODEM_1K,
                 TransferProtocol.XMODEM_CRC,
@@ -2149,6 +2150,7 @@ class SettingsDialog(tk.Toplevel):
             TransferProtocol.RAWTCP,
             TransferProtocol.TURBOMODEM,
             TransferProtocol.ZMODEM,
+            TransferProtocol.HMODEM,  # HandyTerm (C64)
             TransferProtocol.PUNTER,
             TransferProtocol.XMODEM_1K,
             TransferProtocol.XMODEM_CRC,
@@ -2175,6 +2177,11 @@ class SettingsDialog(tk.Toplevel):
         ttk.Label(
             proto_frame,
             text="📡 ZModem: Standard BBS protocol (auto-download)",
+            font=("Arial", 8, "italic"),
+        ).pack(anchor=tk.W)
+        ttk.Label(
+            proto_frame,
+            text="📟 HModem: HandyTerm batch protocol (C64)",
             font=("Arial", 8, "italic"),
         ).pack(anchor=tk.W)
         ttk.Label(
@@ -6527,6 +6534,7 @@ class BBSTerminal(TextSelectionMixin, tk.Tk):
             TransferProtocol.PUNTER,
             TransferProtocol.RAWTCP,
             TransferProtocol.ZMODEM,
+            TransferProtocol.HMODEM,  # HandyTerm (C64)
         ]:
             # Diese Protokolle verwalten Dateinamen selbst
             filepath = download_dir
@@ -6705,6 +6713,7 @@ class BBSTerminal(TextSelectionMixin, tk.Tk):
                             not in [
                                 TransferProtocol.YMODEM,
                                 TransferProtocol.TURBOMODEM,
+                                TransferProtocol.HMODEM,
                                 TransferProtocol.PUNTER,
                                 TransferProtocol.RAWTCP,
                             ]
@@ -6782,7 +6791,7 @@ class BBSTerminal(TextSelectionMixin, tk.Tk):
                                 )
 
                         # YModem/TurboModem: Zeige Statistiken
-                        elif self.current_protocol == TransferProtocol.TURBOMODEM:
+                        elif self.current_protocol in (TransferProtocol.TURBOMODEM, TransferProtocol.HMODEM):
                             # TurboModem Multi-File: Prüfe ob mehrere Dateien empfangen wurden
                             turbo_files = getattr(
                                 transfer, "turbomodem_received_files", []
@@ -6827,7 +6836,7 @@ class BBSTerminal(TextSelectionMixin, tk.Tk):
                                 )
 
                                 messagebox.showinfo(
-                                    "TurboModem Multi-File Download Complete",
+                                    f"{self.current_protocol.value} Multi-File Download Complete",
                                     f"Files received: {len(turbo_files)}\n"
                                     f"Saved to: {download_dir}\n\n"
                                     f"{file_list}\n\n"
@@ -6862,7 +6871,7 @@ class BBSTerminal(TextSelectionMixin, tk.Tk):
                                         )
 
                                     messagebox.showinfo(
-                                        "TurboModem Download Complete",
+                                        f"{self.current_protocol.value} Download Complete",
                                         f"File: {os.path.basename(downloaded_file)}\n"
                                         f"Saved to: {download_dir}\n"
                                         f"Size: {file_size:,} bytes\n"
@@ -6905,7 +6914,7 @@ class BBSTerminal(TextSelectionMixin, tk.Tk):
                                         )
 
                                     messagebox.showinfo(
-                                        "TurboModem Download Complete",
+                                        f"{self.current_protocol.value} Download Complete",
                                         f"File: {received_filename}\n"
                                         f"Saved to: {download_dir}\n"
                                         f"Size: {file_size:,} bytes\n"
@@ -6921,7 +6930,7 @@ class BBSTerminal(TextSelectionMixin, tk.Tk):
                             else:
                                 messagebox.showinfo(
                                     "Download Complete",
-                                    f"TurboModem transfer complete!\n"
+                                    f"{self.current_protocol.value} transfer complete!\n"
                                     f"Saved to: {download_dir}",
                                 )
 
@@ -8290,6 +8299,7 @@ class BBSTerminal(TextSelectionMixin, tk.Tk):
             TransferProtocol.RAWTCP,  # 🚀 MAX SPEED (LAN)
             TransferProtocol.TURBOMODEM,  # ⚡ ULTRA FAST!
             TransferProtocol.ZMODEM,  # 📡 Standard BBS
+            TransferProtocol.HMODEM,  # HandyTerm (C64)
             TransferProtocol.PUNTER,  # 📦 Multi-File
             TransferProtocol.XMODEM_1K,
             TransferProtocol.XMODEM_CRC,
