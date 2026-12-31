@@ -2,7 +2,7 @@
 
 A modern Python-based terminal emulator for connecting to Commodore 64 BBS systems via Telnet. Features authentic PETSCII rendering using original C64 ROM fonts, file transfer support, and a full-featured macro/hotkey editor.
 
-**Version:** 1.1  
+**Version:** 1.2
 **Author:** lA-sTYLe/Quantum (2026)
 
 ## Features
