@@ -28,6 +28,7 @@ class TransferProtocol(Enum):
     XMODEM_1K = "XModem-1K"
     YMODEM = "YModem"
     ZMODEM = "ZModem"
+    HMODEM = "HModem"              # HandyTerm (C64), Batch
     PUNTER = "Punter"              # Single-File Punter (kein Header)
     PUNTER_MULTI = "Multi-Punter"  # Multi-Punter Batch (Header pro Datei)
     TURBOMODEM = "TurboModem"      # Ultra-fast! 10-20x faster than XModem
@@ -345,7 +346,8 @@ class FileTransfer:
         if isinstance(filepath, list) and len(filepath) > 1:
             if self.protocol not in [TransferProtocol.YMODEM, TransferProtocol.RAWTCP,
                                      TransferProtocol.PUNTER, TransferProtocol.PUNTER_MULTI,
-                                     TransferProtocol.TURBOMODEM, TransferProtocol.ZMODEM]:
+                                     TransferProtocol.TURBOMODEM, TransferProtocol.ZMODEM,
+                                     TransferProtocol.HMODEM]:
                 self.log(f"⚠ {self.protocol.value} unterstützt kein Multi-File, nehme erste Datei")
                 filepath = filepath[0]
         
@@ -374,6 +376,11 @@ class FileTransfer:
             # TurboModem: Unterstützt auch Multi-File!
             if self.protocol == TransferProtocol.TURBOMODEM:
                 return self._turbomodem_send(filepath, callback)  # Akzeptiert String oder Liste
+            
+            # HModem: Batch, eine oder mehrere Dateien
+            if self.protocol == TransferProtocol.HMODEM:
+                import hmodem
+                return hmodem.send(self, filepath, callback)
             
             # Restliche Protokolle: Single-File only (außer ZModem)
             if isinstance(filepath, list):
@@ -422,6 +429,10 @@ class FileTransfer:
                 # Beide Punter-Varianten verwenden Header
                 self.log("    -> routing to _punter_receive()")
                 return self._punter_receive(filepath, callback)
+            elif self.protocol == TransferProtocol.HMODEM:
+                import hmodem
+                self.turbomodem_received_files = hmodem.receive(self, filepath, callback)
+                return bool(self.turbomodem_received_files)
             elif self.protocol == TransferProtocol.TURBOMODEM:
                 # TurboModem gibt (success, files_list) zurück für Multi-File Support
                 success, received_files = self._turbomodem_receive(filepath, callback)
@@ -3639,6 +3650,7 @@ class FileTransfer:
         
         try:
             turbo = TurboModem(self.connection, debug=self.debug_enabled)
+            turbo.cancel_check = lambda: self.cancel_requested
             
             if is_multi:
                 # Multi-File: send_files() verwenden
@@ -3710,6 +3722,7 @@ class FileTransfer:
         
         try:
             turbo = TurboModem(self.connection, debug=self.debug_enabled)
+            turbo.cancel_check = lambda: self.cancel_requested
             
             # MULTI-FILE: receive_files() empfängt alle Dateien bis TBND
             success, received_files = turbo.receive_files(target_dir, callback)
